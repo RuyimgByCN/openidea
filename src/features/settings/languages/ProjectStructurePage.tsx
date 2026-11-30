@@ -21,6 +21,7 @@ import {
   Tree,
   folderIconName,
   showContextMenu,
+  tooltipAttrs,
   type DialogButton,
   type FolderKind,
   type IconName,
@@ -92,6 +93,15 @@ interface DirNode {
 }
 
 const inside = (root: string, path: string) => path === root || path.startsWith(root + "/");
+
+const isAbsolutePath = (path: string) => /^(?:[A-Za-z]:[\\/]|\/)/.test(path);
+
+const browseDefault = (root: string | null, value: string | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  if (!trimmed) return root || undefined;
+  if (isAbsolutePath(trimmed)) return trimmed;
+  return root ? `${root}/${trimmed}` : trimmed;
+};
 
 const ROLES: Array<{ role: FolderRole; label: string; title: string; kind: FolderKind; cls: string }> = [
   { role: "source", label: "Sources", title: "Source Folders", kind: "source", cls: styles.sourceTitle! },
@@ -260,7 +270,7 @@ function ContentRoots({ root, children }: { root: string; children: ReactNode })
       </div>
       <div className={clsx(styles.rootItem, styles.contentRoot)}>
         <Icon name="module" size={14} />
-        <span className={styles.rootPath} title={root}>
+        <span className={styles.rootPath} {...tooltipAttrs(root, undefined, true)}>
           {root}
         </span>
       </div>
@@ -268,7 +278,7 @@ function ContentRoots({ root, children }: { root: string; children: ReactNode })
       {list.map((r) => (
         <div key={r} className={clsx(styles.rootItem, styles.contentRoot)}>
           <Icon name="module" size={14} />
-          <span className={styles.rootPath} title={r}>
+          <span className={styles.rootPath} {...tooltipAttrs(r, undefined, true)}>
             {r}
           </span>
           <IconButton
@@ -376,7 +386,7 @@ function ProjectSection() {
                 const picked = await choosePath({
                   directory: true,
                   title: "Select Compiler Output Directory",
-                  defaultPath: compilerOutput || root || undefined,
+                  defaultPath: browseDefault(root, compilerOutput),
                 });
                 if (picked) setCompilerOutput(root && inside(root, picked) ? relativePath(root, picked) : picked);
               }}
@@ -530,7 +540,7 @@ function ModuleSourcesTab({ moduleKey }: { moduleKey: string }) {
           const shown = x.path || name || ".";
           return (
             <div key={x.path} className={styles.rootItem}>
-              <span className={styles.rootPath} title={x.path || root || undefined}>
+              <span className={styles.rootPath} {...tooltipAttrs(x.path || root || undefined, undefined, true)}>
                 {shown}
                 {x.detectedFrom && <span className={styles.rootHint}> {tx`detected from ${x.detectedFrom}`}</span>}
               </span>
@@ -587,6 +597,7 @@ function ModuleSourcesTab({ moduleKey }: { moduleKey: string }) {
               expanded={expanded}
               onExpandedChange={(set) => setExpanded(set)}
               multiSelect
+              horizontalScroll
               selected={selectedKeys}
               onSelectionChange={(keys) => setSelectedKeys(new Set(keys))}
               getIcon={(n) => {
@@ -720,7 +731,7 @@ function ProjectDependencies() {
               onChange={(checked) => toggle(c.path, checked)}
               aria-label={tx`The project depends on ${c.name}`}
             />
-            <span className={styles.rootPath} title={c.path}>
+            <span className={styles.rootPath} {...tooltipAttrs(c.path, undefined, true)}>
               {tildify(c.path)}
             </span>
           </div>
@@ -812,7 +823,7 @@ function MemberDependencies({ members }: { members: readonly string[] }) {
                     onChange={(checked) => toggle(c.path, checked)}
                     aria-label={tx`The root depends on ${c.name}`}
                   />
-                  <span className={styles.rootPath} title={c.path}>
+                  <span className={styles.rootPath} {...tooltipAttrs(c.path, undefined, true)}>
                     {tildify(c.path)}
                   </span>
                 </div>
@@ -925,6 +936,7 @@ function ModulesSection() {
   };
 
   const activeMod = modules.find((m) => m.key === activeKey) ?? modules[0];
+  const customTestOutputSupported = activeKey === "." && activeMod?.buildTool === "custom";
 
   return (
     <div className={styles.page}>
@@ -1067,7 +1079,7 @@ function ModulesSection() {
                       const picked = await choosePath({
                         directory: true,
                         title: "Select Compiler Output Directory",
-                        defaultPath: currentModuleCfg.compilerOutput || root || undefined,
+                        defaultPath: browseDefault(root, currentModuleCfg.compilerOutput),
                       });
                       if (picked)
                         updateModuleCfg({
@@ -1080,20 +1092,24 @@ function ModulesSection() {
               <Row
                 label="Test output path"
                 htmlFor={testOutId}
-                hint="Custom test output paths are not supported yet. Maven and Gradle manage their own test output."
+                hint={
+                  customTestOutputSupported
+                    ? "Directory for test classes when not managed by Maven or Gradle."
+                    : "Custom test output paths are not supported yet. Maven and Gradle manage their own test output."
+                }
               >
                 <span className={styles.pathRow}>
                   <Input
                     id={testOutId}
                     mono
                     className={styles.pathInput}
-                    disabled
+                    disabled={!customTestOutputSupported}
                     value={currentModuleCfg.testCompilerOutput}
                     placeholder="target/test-classes"
                     onChange={(e) => updateModuleCfg({ testCompilerOutput: e.target.value })}
                   />
                   <IconButton
-                    disabled
+                    disabled={!customTestOutputSupported}
                     icon="folder-open"
                     size="small"
                     title="Browse…"
@@ -1101,7 +1117,7 @@ function ModulesSection() {
                       const picked = await choosePath({
                         directory: true,
                         title: "Select Test Output Directory",
-                        defaultPath: currentModuleCfg.testCompilerOutput || root || undefined,
+                        defaultPath: browseDefault(root, currentModuleCfg.testCompilerOutput),
                       });
                       if (picked)
                         updateModuleCfg({

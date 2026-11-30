@@ -217,4 +217,46 @@ describe("Project Structure module overrides", () => {
     expect(within(marked).getByRole("button", { name: "Unmark bi" })).toBeInTheDocument();
     expect(within(marked).queryByRole("button", { name: "Unmark demo" })).not.toBeInTheDocument();
   });
+
+  it("uses custom verbatim tooltips for content roots and enables custom module test output paths", async () => {
+    act(() => useSettingsDialog.setState({ projectStructureOpen: false }));
+    const longRoot = "/Users/dream-mini/Main/xlrj/ejsh/EJSH-very-long-project-directory";
+    useProject.setState({
+      settings: structuredClone(DEFAULT_SETTINGS) as Settings,
+      project: { name: "EJSH", root: longRoot } as never,
+    });
+    await act(async () => openProjectStructure("modules"));
+
+    const marked = screen.getByRole("region", { name: "Marked folders" });
+    const rootPathEl = within(marked).getByText(longRoot);
+    expect(rootPathEl).toHaveAttribute("data-tooltip", longRoot);
+    expect(rootPathEl).toHaveAttribute("data-tooltip-verbatim", "");
+    expect(rootPathEl).not.toHaveAttribute("title");
+
+    // In Paths tab, a custom (non-Maven/Gradle) root module can edit both Output path and Test output path.
+    fireEvent.click(screen.getByRole("tab", { name: "Paths" }));
+    const outputInput = screen.getByLabelText("Output path");
+    const testOutputInput = screen.getByLabelText("Test output path");
+    expect(outputInput).toBeEnabled();
+    expect(testOutputInput).toBeEnabled();
+    fireEvent.change(outputInput, { target: { value: "WebRoot/WEB-INF/classes" } });
+    fireEvent.change(testOutputInput, { target: { value: "out/test-classes" } });
+    expect(outputInput).toHaveValue("WebRoot/WEB-INF/classes");
+    expect(testOutputInput).toHaveValue("out/test-classes");
+
+    // When Maven owns the build, Test output path stays disabled.
+    act(() => useSettingsDialog.setState({ projectStructureOpen: false }));
+    vi.mocked(commands.buildModel).mockResolvedValue({
+      status: "ok",
+      data: { maven: { projects: [] }, gradle: [] },
+    } as never);
+    try {
+      await act(async () => openProjectStructure("modules"));
+      fireEvent.click(screen.getByRole("tab", { name: "Paths" }));
+      expect(await screen.findByText(/Maven and Gradle manage their own test output/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Test output path")).toBeDisabled();
+    } finally {
+      vi.mocked(commands.buildModel).mockResolvedValue({ status: "error", error: "no build model" } as never);
+    }
+  });
 });
