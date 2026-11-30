@@ -546,14 +546,13 @@ fn project_structure_groups(root: &Path, s: &Settings) -> Vec<LibraryGroup> {
         let mut roots = Vec::new();
         for entry in &lib.classes {
             let trimmed = entry.trim();
-            let glob =
-                if let Some(base) = trimmed.strip_suffix("/**/*.jar").or_else(|| trimmed.strip_suffix(r"\**\*.jar")) {
-                    Some((base, true))
-                } else if let Some(base) = trimmed.strip_suffix("/*.jar").or_else(|| trimmed.strip_suffix(r"\*.jar")) {
-                    Some((base, false))
-                } else {
-                    None
-                };
+            let glob = trimmed
+                .strip_suffix("/**/*.jar")
+                .or_else(|| trimmed.strip_suffix(r"\**\*.jar"))
+                .map(|base| (base, true))
+                .or_else(|| {
+                    trimmed.strip_suffix("/*.jar").or_else(|| trimmed.strip_suffix(r"\*.jar")).map(|base| (base, false))
+                });
             if let Some((base, recursive)) = glob {
                 let Some(dir) = crate::apply::setting_path(root, base) else { continue };
                 let mut jars = Vec::new();

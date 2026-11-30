@@ -700,13 +700,13 @@ fn expand_library_class_entry(root: &Path, entry: &str) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let glob = if let Some(base) = trimmed.strip_suffix("/**/*.jar").or_else(|| trimmed.strip_suffix(r"\**\*.jar")) {
-        Some((base, true))
-    } else if let Some(base) = trimmed.strip_suffix("/*.jar").or_else(|| trimmed.strip_suffix(r"\*.jar")) {
-        Some((base, false))
-    } else {
-        None
-    };
+    let glob = trimmed
+        .strip_suffix("/**/*.jar")
+        .or_else(|| trimmed.strip_suffix(r"\**\*.jar"))
+        .map(|base| (base, true))
+        .or_else(|| {
+            trimmed.strip_suffix("/*.jar").or_else(|| trimmed.strip_suffix(r"\*.jar")).map(|base| (base, false))
+        });
     if let Some((base, recursive)) = glob {
         let Some(dir) = ide_sdk::apply::setting_path(root, base) else { return Vec::new() };
         let mut jars = Vec::new();
