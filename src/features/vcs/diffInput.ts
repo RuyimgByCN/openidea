@@ -9,7 +9,7 @@ import { editorService, type EditorInput } from "@/workbench/contributions";
 import { baseName, effectiveKind } from "./model";
 import { readWorkingText } from "./ops";
 import { changeFileNodes, groupFileNodes, renamedFromPath, stagingSide, type ChangeNode } from "./changes";
-import { currentRepoRoot, statusOf } from "./store";
+import { baseRevisionFor, currentRepoRoot, statusOf } from "./store";
 import { repositoryPath } from "./repositoryPaths";
 import { stagingAreaOn } from "./staging";
 import { stagingVersions } from "./stagingVersions";
@@ -266,10 +266,11 @@ export function changeNodeDiff(node: ChangeNode, line?: number): DiffData {
 export function stagingGutterDiffData(path: string, line?: number, range?: StagingRange): DiffData {
   const status = statusOf(path);
   const versions = status && stagingVersions(status);
+  const baseRev = baseRevisionFor(path);
   return {
     ...(versions || {
       path,
-      left: { type: "rev", rev: "HEAD", label: "HEAD" },
+      left: { type: "rev", rev: baseRev, label: baseRev },
       middle: { type: "rev", rev: ":0" },
       right: { type: "worktree", label: "Local Version" },
     }),
@@ -309,9 +310,10 @@ export function workingDiffData(
   st: FileStatus | undefined = statusOf(path),
 ): DiffData {
   const versions = side && st ? stagingVersions(st) : undefined;
+  const baseRev = baseRevisionFor(path);
   if (side === "staged") {
     if (versions) return { path, left: versions.left, right: versions.middle, line };
-    return { path, left: { type: "rev", rev: "HEAD" }, right: { type: "rev", rev: ":0", label: "Index" }, line };
+    return { path, left: { type: "rev", rev: baseRev }, right: { type: "rev", rev: ":0", label: "Index" }, line };
   }
   if (side === "unstaged") {
     if (versions) return { path, left: versions.middle, right: versions.right, line };
@@ -322,8 +324,8 @@ export function workingDiffData(
     kind === "untracked" || kind === "added"
       ? { type: "text", text: "", label: "(does not exist)", absent: true }
       : st?.renamedFrom
-        ? { type: "rev", rev: "HEAD", path: renamedFromPath(st) ?? undefined, label: `HEAD (${st.renamedFrom})` }
-        : { type: "rev", rev: "HEAD" };
+        ? { type: "rev", rev: baseRev, path: renamedFromPath(st) ?? undefined, label: `${baseRev} (${st.renamedFrom})` }
+        : { type: "rev", rev: baseRev };
   const right: DiffSide =
     kind === "deleted" ? { type: "text", text: "", label: "(deleted)", absent: true } : { type: "worktree" };
   return { path, left, right, line };

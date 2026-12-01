@@ -179,6 +179,10 @@ impl LogAccess {
     }
 }
 
+fn as_svn(backend: &dyn Backend) -> Option<&SvnRepo> {
+    (backend as &dyn std::any::Any).downcast_ref::<SvnRepo>()
+}
+
 /// A repository of the project (IDEA's VCS root).
 #[derive(Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +225,14 @@ pub struct VcsRoot {
     #[serde(default)]
     #[specta(optional)]
     pub unavailable: bool,
+    /// Repository URL for Subversion working copies.
+    #[serde(default)]
+    #[specta(optional)]
+    pub svn_url: Option<String>,
+    /// Current working copy revision for Subversion.
+    #[serde(default)]
+    #[specta(optional)]
+    pub svn_revision: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Type)]
@@ -580,11 +592,58 @@ pub async fn vcs_detected_roots(host: &Host, window: &str) -> IdeResult<Vec<Path
     blocking(move || project.detected_repository_roots()).await
 }
 
-fn unavailable_vcs_root(root: &Path) -> VcsRoot {
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedVcsRoot {
+    pub path: ide_core::IpcPath,
+    pub kind: VcsKind,
+    #[serde(default)]
+    pub available_kinds: Vec<VcsKind>,
+}
+
+/// Directory Mappings: detected repository roots with their VCS kind (Git or Subversion).
+#[command(trust = always)]
+pub async fn vcs_detected_root_entries(host: &Host, window: &str) -> IdeResult<Vec<DetectedVcsRoot>> {
+    let project = host.project(window)?;
+    blocking(move || {
+        let detected = project.detected_vcs_roots()?;
+        let repos = project.repos();
+        let backends = project.backends();
+        let kinds = &project.settings.effective().vcs.mappings.kinds;
+        let mut entries = Vec::with_capacity(detected.len());
+        for (path, available_kinds) in detected {
+            let mapped = kinds.iter().find_map(|(key, &kind)| {
+                let resolved = ide_core::workflow_settings::VcsMappings::resolve(&project.root, key);
+                (resolved == path).then_some(match kind {
+                    ide_core::workflow_settings::VcsMappingKind::Git => VcsKind::Git,
+                    ide_core::workflow_settings::VcsMappingKind::Subversion => VcsKind::Subversion,
+                })
+            });
+            let active_kind = if let Some(b) = backends.iter().find(|b| b.root() == path) {
+                b.kind()
+            } else if repos.at_root(&path).is_some() {
+                VcsKind::Git
+            } else if let Some(m) = mapped.filter(|k| available_kinds.contains(k)) {
+                m
+            } else if available_kinds.contains(&VcsKind::Git) {
+                VcsKind::Git
+            } else if let Some(first) = available_kinds.first().copied() {
+                first
+            } else {
+                continue;
+            };
+            entries.push(DetectedVcsRoot { path: path.into(), kind: active_kind, available_kinds });
+        }
+        Ok(entries)
+    })
+    .await
+}
+
+fn unavailable_vcs_root(root: &Path, kind: VcsKind) -> VcsRoot {
     VcsRoot {
         root: root.into(),
         branch_root: root.into(),
-        kind: VcsKind::Git,
+        kind,
         operation: None,
         interactive_rebase: false,
         head: None,
@@ -595,6 +654,8 @@ fn unavailable_vcs_root(root: &Path) -> VcsRoot {
         has_remotes: None,
         resolved_conflicts: Vec::new(),
         unavailable: true,
+        svn_url: None,
+        svn_revision: None,
     }
 }
 
@@ -630,7 +691,7 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
             .iter()
             .map(|(r, available, dirs)| {
                 if !available {
-                    return unavailable_vcs_root(r.root());
+                    return unavailable_vcs_root(r.root(), VcsKind::Git);
                 }
                 let branch_root = dirs.as_ref().and_then(|[_, common_dir]| branch_roots.get(common_dir));
                 let (head, head_commit) = r.head().unwrap_or_default();
@@ -646,7 +707,7 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
                 let has_remotes = trusted.then(|| r.has_remotes().ok()).flatten();
                 let shallow = r.is_shallow().unwrap_or(false);
                 if r.is_stale() {
-                    return unavailable_vcs_root(r.root());
+                    return unavailable_vcs_root(r.root(), VcsKind::Git);
                 }
                 VcsRoot {
                     root: r.root().into(),
@@ -667,16 +728,39 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
                     has_remotes,
                     resolved_conflicts,
                     unavailable: false,
+                    svn_url: None,
+                    svn_revision: None,
                 }
             })
             .collect();
         // A non-Git working copy shows its own head (a stream, `trunk`) where Git shows the branch.
-        roots.extend(backends.iter().map(|b| VcsRoot {
-            root: b.root().into(),
-            branch_root: b.root().into(),
-            kind: b.kind(),
-            head: b.head_label(),
-            ..VcsRoot::default()
+        roots.extend(backends.iter().map(|b| {
+            if let Some(svn) = as_svn(b.as_ref()) {
+                if svn.is_stale() {
+                    return unavailable_vcs_root(svn.root(), VcsKind::Subversion);
+                }
+                if let Some((head, url, rev_label)) = svn.cached_summary_metadata() {
+                    let svn_revision = rev_label.strip_prefix('r').unwrap_or(&rev_label).to_owned();
+                    return VcsRoot {
+                        root: svn.root().into(),
+                        branch_root: svn.root().into(),
+                        kind: VcsKind::Subversion,
+                        head,
+                        head_commit: Some(rev_label),
+                        has_remotes: Some(!url.is_empty()),
+                        svn_url: Some(url),
+                        svn_revision: Some(svn_revision),
+                        ..VcsRoot::default()
+                    };
+                }
+            }
+            VcsRoot {
+                root: b.root().into(),
+                branch_root: b.root().into(),
+                kind: b.kind(),
+                head: b.head_label(),
+                ..VcsRoot::default()
+            }
         }));
         Ok(roots)
     })
@@ -688,6 +772,9 @@ pub async fn vcs_branch_info(host: &Host, window: &str, repo: Option<PathBuf>) -
     let project = LogAccess::new(host, window, repo.as_deref());
     blocking(move || {
         if let Some(backend) = project.backend(repo.as_deref()) {
+            if let Some(svn) = as_svn(backend.as_ref()) {
+                return svn.branch_info();
+            }
             return Ok(BranchInfo { head: backend.head_label(), ..BranchInfo::default() });
         }
         project.with_log_repo_at(repo.as_deref(), |r| r.branch_info())
@@ -730,6 +817,9 @@ pub async fn vcs_staging_line_hunks(
 ) -> IdeResult<Option<ide_vcs::StagingLineHunks>> {
     let project = host.project(window)?;
     blocking(move || {
+        if project.backend_of(&path).is_some() {
+            return Ok(None);
+        }
         let text = project.text_of(&path)?;
         project.with_repo_of(&path, |repo| {
             repo.staging_line_hunks(
@@ -771,17 +861,27 @@ pub async fn vcs_image_at(host: &Host, window: &str, path: PathBuf, rev: String)
     blocking(move || {
         let mime = ide_vfs::image_mime(&path)
             .ok_or_else(|| ide_core::IdeError::invalid(format!("{} is not a supported image", path.display())))?;
-        let read = |repo: &Repo| repo.file_bytes_at_bounded(&path, &rev, ide_vfs::MAX_IMAGE_SIZE as usize);
+        let read_backend = |backend: &dyn Backend| {
+            if let Some(repo) = backend.as_git() {
+                repo.file_bytes_at_bounded(&path, &rev, ide_vfs::MAX_IMAGE_SIZE as usize)
+            } else if let Some(svn) = as_svn(backend) {
+                svn.file_bytes_at_bounded(&path, &rev, ide_vfs::MAX_IMAGE_SIZE as usize)
+            } else {
+                backend.file_bytes_at(&path, Some(&rev))
+            }
+        };
         let bytes = if let Some(project) = project {
             if !ide_vfs::on_local_drive(&path)
                 && external.is_none()
                 && !project.repos().all().iter().any(|repo| ide_vfs::same_share(repo.root(), &path))
+                && !project.backends().iter().any(|b| ide_vfs::same_share(b.root(), &path))
             {
                 return Err(ide_core::IdeError::invalid("image is not on a local drive or an opened share"));
             }
-            project.with_log_repo_of(&path, read)?
+            project.with_log_backend_of(&path, read_backend)?
         } else {
-            read(external.as_deref().ok_or_else(|| ide_core::IdeError::unavailable("external Git log is not open"))?)?
+            let ext = external.ok_or_else(|| ide_core::IdeError::unavailable("external Git log is not open"))?;
+            read_backend(ext.as_ref())?
         };
         Ok(bytes.map(|bytes| format!("data:{mime};base64,{}", ide_vfs::base64(&bytes))))
     })
@@ -824,7 +924,18 @@ pub async fn vcs_diff_entries(
             .into_iter()
             .map(|DiffEntryRequest { path: IpcPath(path), rev }| {
                 if let Some(project) = &project {
-                    return project.with_log_repo_of(&path, |repo| repo.diff_entry_at(&path, &rev)).ok().flatten();
+                    return project
+                        .with_log_backend_of(&path, |b| {
+                            if let Some(repo) = b.as_git() {
+                                repo.diff_entry_at(&path, &rev)
+                            } else if let Some(svn) = as_svn(b) {
+                                svn.diff_entry_at(&path, &rev)
+                            } else {
+                                Ok(b.file_mode_at(&path, Some(&rev))?.map(|mode| DiffEntry { mode, gitlink: None }))
+                            }
+                        })
+                        .ok()
+                        .flatten();
                 }
                 external
                     .iter()
@@ -857,6 +968,18 @@ pub async fn vcs_blame(
             let revision = revision.as_deref();
             if let Some(repo) = backend.as_git() {
                 repo.blame_with_options(&path, text, revision, encoding, project.settings.effective().vcs.git.annotate)
+            } else if let Some(svn) = as_svn(backend) {
+                let s = project.settings.effective().vcs.svn;
+                svn.blame_with_options(
+                    &path,
+                    text,
+                    revision,
+                    encoding,
+                    SvnAnnotateOptions {
+                        use_merge_history: s.annotate_use_merge_history,
+                        ignore_whitespace: s.annotate_ignore_whitespace,
+                    },
+                )
             } else {
                 backend.blame(&path, text, revision, encoding)
             }
@@ -1009,7 +1132,16 @@ pub async fn vcs_log_refs(
 #[command(trust = always)]
 pub async fn vcs_log_users(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Vec<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.log_users())).await
+    blocking(move || {
+        if let Some(backend) = project.backend(repo.as_deref()) {
+            if let Some(svn) = as_svn(backend.as_ref()) {
+                return svn.log_users();
+            }
+            return Ok(Vec::new());
+        }
+        project.with_git_log_or_default(repo.as_deref(), |r| r.log_users())
+    })
+    .await
 }
 
 #[command(trust = always)]
@@ -1054,6 +1186,9 @@ pub async fn vcs_log_details_batch(
     let cancel = host.begin_project_read_request(window, request);
     let result = blocking(move || {
         if let Some(backend) = project.backend(repo.as_deref()) {
+            if let Some(svn) = as_svn(backend.as_ref()) {
+                return svn.log_details_batch_cancellable(&revisions, &cancel);
+            }
             return revisions.iter().map(|revision| backend.log_details(revision)).collect();
         }
         project.with_log_repo_at(repo.as_deref(), |r| {
@@ -1071,6 +1206,9 @@ pub async fn vcs_log_details_batch(
 pub async fn vcs_invalidate_log_signatures(host: &Host, window: &str, repo: PathBuf) -> IdeResult<()> {
     let project = LogAccess::new(host, window, Some(&repo));
     blocking(move || {
+        if project.backend(Some(&repo)).is_some() {
+            return Ok(());
+        }
         project.with_log_repo_at(Some(&repo), |repo| {
             repo.invalidate_log_signatures();
             Ok(())
@@ -1088,7 +1226,18 @@ pub async fn vcs_revision_children(
     directory: String,
 ) -> IdeResult<Vec<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.revision_children(&revision, &directory))).await
+    blocking(move || {
+        project.with_log_backend_at(repo.as_deref(), |b| {
+            if let Some(git) = b.as_git() {
+                git.revision_children(&revision, &directory)
+            } else if let Some(svn) = as_svn(b) {
+                svn.revision_children(&revision, &directory)
+            } else {
+                Err(ide_core::IdeError::unavailable("repository does not support revision children"))
+            }
+        })
+    })
+    .await
 }
 
 #[command(trust = always)]
@@ -1099,7 +1248,18 @@ pub async fn vcs_revision_files(
     revision: String,
 ) -> IdeResult<Vec<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.revision_files(&revision))).await
+    blocking(move || {
+        project.with_log_backend_at(repo.as_deref(), |b| {
+            if let Some(git) = b.as_git() {
+                git.revision_files(&revision)
+            } else if let Some(svn) = as_svn(b) {
+                svn.revision_files(&revision)
+            } else {
+                Err(ide_core::IdeError::unavailable("repository does not support revision files"))
+            }
+        })
+    })
+    .await
 }
 
 #[command(trust = always)]
@@ -1189,9 +1349,13 @@ pub async fn vcs_commit_selection_changes(
 ) -> IdeResult<Vec<RevisionChange>> {
     let project = LogAccess::new(host, window, repo.as_deref());
     let cancel = host.begin_project_read_request(window, request);
-    let result =
-        blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.commit_selection_changes(&commits, &cancel)))
-            .await;
+    let result = blocking(move || {
+        if let Some(backend) = project.backend(repo.as_deref()) {
+            return backend.commits_changes(&commits);
+        }
+        project.with_log_repo_at(repo.as_deref(), |r| r.commit_selection_changes(&commits, &cancel))
+    })
+    .await;
     host.end_request(request);
     result
 }
@@ -1257,6 +1421,30 @@ pub async fn vcs_add_to_ignore(
     host.require_trust(window)?;
     let project = host.project(window)?;
     blocking(move || {
+        if destination == IgnoreDestination::SvnIgnore {
+            let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+            for path in &paths {
+                let backend = project.backend_of(path).ok_or_else(|| {
+                    ide_core::IdeError::invalid("Ignore selection is not in a Subversion working copy")
+                })?;
+                if as_svn(backend.as_ref()).is_none() {
+                    return Err(ide_core::IdeError::invalid("Ignore selection is not in a Subversion working copy"));
+                }
+                groups.entry(backend.root().to_path_buf()).or_default().push(path.clone());
+            }
+            project.with_disk_sync(|| {
+                for (root, group_paths) in groups {
+                    project.with_svn_at(Some(&root), |s| s.add_to_ignore(&group_paths))?;
+                }
+                Ok(())
+            })?;
+            project.watcher.reload_ignore_rules();
+            for (_, watcher) in project.content_watchers.lock().iter() {
+                watcher.reload_ignore_rules();
+            }
+            project.sink.emit(ide_core::IdeEvent::VcsChanged { root: project.root.clone().into() });
+            return Ok(Vec::new());
+        }
         // The Changes view lists every repository of the window (the project's and the
         // attached ones'): a path inside the project folder, or in any of those repositories.
         // The folder check stays so a request right after opening, before the repositories
@@ -2066,8 +2254,18 @@ pub async fn vcs_update_branches(
 #[command(trust = always)]
 pub async fn vcs_conflict_versions(host: &Host, window: &str, path: PathBuf) -> IdeResult<ide_vcs::MergeVersions> {
     let project = host.project(window)?;
-    blocking(move || project.with_repo_of(&path, |r| r.merge_versions(&path, project.vcs_encoding(&path, Some(":2"))?)))
-        .await
+    blocking(move || {
+        project.with_backend_of(&path, |b| {
+            if let Some(git) = b.as_git() {
+                git.merge_versions(&path, project.vcs_encoding(&path, Some(":2"))?)
+            } else if let Some(svn) = as_svn(b) {
+                svn.merge_versions(&path, project.vcs_encoding(&path, None)?)
+            } else {
+                Err(ide_core::IdeError::unavailable("conflict resolution is not supported by this VCS backend"))
+            }
+        })
+    })
+    .await
 }
 
 #[command(trust = trusted)]
@@ -2083,8 +2281,18 @@ pub async fn vcs_accept_conflict_side(
         ide_vcs::ConflictSide::Ours => "Accept yours",
         ide_vcs::ConflictSide::Theirs => "Accept theirs",
     };
-    blocking(move || per_repo(&project, &paths, Some(label), |repo, paths| repo.accept_conflict_side(paths, side)))
-        .await
+    blocking(move || {
+        per_backend(&project, &paths, Some(label), |b, paths| {
+            if let Some(git) = b.as_git() {
+                git.accept_conflict_side(paths, side)
+            } else if let Some(svn) = as_svn(b) {
+                svn.accept_conflict_side(paths, side)
+            } else {
+                Err(ide_core::IdeError::unavailable("conflict resolution is not supported by this VCS backend"))
+            }
+        })
+    })
+    .await
 }
 
 #[command(trust = trusted)]
@@ -2206,7 +2414,7 @@ pub async fn vcs_config_get(
     key: String,
 ) -> IdeResult<Option<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.config_get(&key))).await
+    blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.config_get(&key))).await
 }
 
 #[command(trust = always)]
@@ -2217,7 +2425,7 @@ pub async fn vcs_config_get_bool(
     key: String,
 ) -> IdeResult<Option<bool>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.config_get_bool(&key))).await
+    blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.config_get_bool(&key))).await
 }
 
 /// The effective signing settings for one registered Git repository.
@@ -2524,7 +2732,7 @@ pub async fn vcs_create_tag(
 #[command(trust = always)]
 pub async fn vcs_tags(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Vec<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.tags())).await
+    blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.tags())).await
 }
 
 /// Merge dialog: merges `branches` into the current branch.
@@ -2636,7 +2844,7 @@ pub async fn vcs_has_commit(host: &Host, window: &str, repo: Option<PathBuf>, re
 pub async fn vcs_remotes(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Vec<Remote>> {
     let project = LogAccess::new(host, window, repo.as_deref());
     blocking(move || {
-        let mut remotes = project.with_log_repo_at(repo.as_deref(), |r| r.remotes())?;
+        let mut remotes = project.with_git_log_or_default(repo.as_deref(), |r| r.remotes())?;
         for r in &mut remotes {
             let resolved = ide_ssh::resolve_ssh_remote_url(&r.url);
             if resolved != r.url {
@@ -2664,7 +2872,13 @@ pub async fn vcs_edit_remote(host: &Host, window: &str, repo: Option<PathBuf>, e
 #[command(trust = always)]
 pub async fn vcs_worktrees(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Vec<Worktree>> {
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.worktrees())).await
+    blocking(move || {
+        if project.backend_at(repo.as_deref()).is_some() {
+            return Ok(Vec::new());
+        }
+        project.with_repo_at(repo.as_deref(), |r| r.worktrees())
+    })
+    .await
 }
 
 #[derive(Clone, Serialize, Deserialize, Type)]
@@ -2821,10 +3035,42 @@ pub async fn vcs_move_worktree(
     .await
 }
 
+fn norm_compare_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn project_compare_scope(project: &Project, paths: &[PathBuf]) -> CompareScope {
+    let mut scope = project.repos().compare_scope(paths);
+    let backends = project.backends();
+    if backends.is_empty() {
+        return scope;
+    }
+    let norm_paths: Vec<PathBuf> = paths.iter().map(|p| norm_compare_path(p)).collect();
+    for backend in &backends {
+        let root = norm_compare_path(backend.root());
+        let matches = norm_paths
+            .iter()
+            .any(|p| root.starts_with(p) || project.backend_of(p).is_some_and(|owner| owner.root() == backend.root()));
+        if matches && !scope.repositories.iter().any(|r| norm_compare_path(&r.0) == root) {
+            scope.repositories.push(backend.root().into());
+        }
+    }
+    scope.skipped_paths.retain(|sp| {
+        let p = &sp.0;
+        let np = norm_compare_path(p);
+        project.backend_of(p).is_none()
+            && !backends.iter().any(|b| {
+                let r = norm_compare_path(b.root());
+                np == r || np.starts_with(&r) || r.starts_with(&np)
+            })
+    });
+    scope
+}
+
 #[command(trust = always)]
 pub async fn vcs_compare_scope(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<CompareScope> {
     let project = host.project(window)?;
-    blocking(move || Ok(project.repos().compare_scope(&paths))).await
+    blocking(move || Ok(project_compare_scope(&project, &paths))).await
 }
 
 #[command(trust = always)]
@@ -2838,8 +3084,51 @@ pub async fn vcs_compare_paths(
 ) -> IdeResult<CompareResult> {
     let project = host.project(window)?;
     let cancel = host.begin_request(request);
-    let result =
-        blocking(move || project.repos().compare_paths(&paths, &revision, repositories.as_deref(), &cancel)).await;
+    let result = blocking(move || {
+        if revision.trim().is_empty() || revision.starts_with('-') {
+            return Err(ide_core::IdeError::invalid("invalid revision"));
+        }
+        let scope = project_compare_scope(&project, &paths);
+        let mut result = if project.repos().is_empty() {
+            CompareResult { repositories: Vec::new(), skipped_paths: scope.skipped_paths.clone() }
+        } else {
+            project.repos().compare_paths(&paths, &revision, repositories.as_deref(), &cancel)?
+        };
+        result.skipped_paths = scope.skipped_paths;
+        for backend in project.backends() {
+            if cancel.is_cancelled() {
+                return Err(ide_core::IdeError::cancelled());
+            }
+            let root_norm = norm_compare_path(backend.root());
+            if !scope.repositories.iter().any(|r| norm_compare_path(&r.0) == root_norm) {
+                continue;
+            }
+            if repositories.as_deref().is_some_and(|roots| !roots.iter().any(|r| norm_compare_path(r) == root_norm)) {
+                continue;
+            }
+            if let Some(svn) = as_svn(backend.as_ref()) {
+                match svn.compare_paths(&paths, &revision, &cancel) {
+                    Ok((resolved, files)) => result.repositories.push(RepositoryComparison {
+                        root: svn.root().into(),
+                        revision: Some(resolved),
+                        files,
+                        error: None,
+                        missing_revision: false,
+                    }),
+                    Err(err) if err.kind == ide_core::error::ErrorKind::Cancelled => return Err(err),
+                    Err(err) => result.repositories.push(RepositoryComparison {
+                        root: svn.root().into(),
+                        revision: None,
+                        files: Vec::new(),
+                        error: Some(err.message),
+                        missing_revision: false,
+                    }),
+                }
+            }
+        }
+        Ok(result)
+    })
+    .await;
     host.end_request(request);
     result
 }
@@ -2881,14 +3170,28 @@ pub async fn vcs_diff_numstat(
     paths: Vec<String>,
 ) -> IdeResult<Vec<FileLineStats>> {
     let project = LogAccess::new(host, window, repo.as_deref());
-    blocking(move || project.with_log_repo_at(repo.as_deref(), |r| r.diff_numstat(&from, &to, &paths))).await
+    blocking(move || {
+        project.with_log_backend_at(repo.as_deref(), |b| {
+            if let Some(git) = b.as_git() {
+                git.diff_numstat(&from, &to, &paths)
+            } else if let Some(svn) = as_svn(b) {
+                svn.diff_numstat(&from, &to, &paths)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    })
+    .await
 }
 
 /// Whether the repository has the executable Git hook `name` (Push dialog › Run Git hooks).
 #[command(trust = always)]
 pub async fn vcs_has_hook(host: &Host, window: &str, repo: Option<PathBuf>, name: String) -> IdeResult<bool> {
     let project = host.project(window)?;
-    blocking(move || project.with_repo_at(repo.as_deref(), |r| r.has_hook(&name))).await
+    blocking(move || {
+        project.with_backend_at(repo.as_deref(), |b| b.as_git().map_or(Ok(false), |git| git.has_hook(&name)))
+    })
+    .await
 }
 
 /// The best common ancestor of `a` and `b` (`git merge-base`), if any.
@@ -2921,28 +3224,79 @@ pub async fn vcs_create_patch(
             PatchSource::Changes { paths, reverse } => {
                 let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
                 if repo.is_some() || base.is_none() {
-                    return project.with_repo_at(repo.as_deref(), |r| {
-                        export_patch(r.create_patch(&paths, reverse)?, r.root(), base)
+                    return project.with_backend_at(repo.as_deref(), |b| {
+                        let patch = if let Some(git) = b.as_git() {
+                            git.create_patch(&paths, reverse)?
+                        } else if let Some(svn) = as_svn(b) {
+                            svn.create_patch(&paths, reverse)?
+                        } else {
+                            return Err(ide_core::IdeError::unavailable(
+                                "create patch is not supported by this VCS backend",
+                            ));
+                        };
+                        export_patch(patch, b.root(), base)
                     });
                 }
-                let groups = project.repos().group(&paths);
-                if groups.is_empty() || groups.iter().map(|(_, paths)| paths.len()).sum::<usize>() != paths.len() {
-                    return Err(ide_core::IdeError::invalid("The selected files must belong to Git repositories"));
+                type PatchPathGroup = (PathBuf, Option<std::sync::Arc<dyn Backend>>, Vec<PathBuf>);
+                let repos = project.repos();
+                let mut groups: Vec<PatchPathGroup> = Vec::new();
+                for path in paths {
+                    if let Some(backend) = project.backend_of(&path) {
+                        match groups.iter_mut().find(|(root, _, _)| root == backend.root()) {
+                            Some((_, _, mine)) => mine.push(path),
+                            None => groups.push((backend.root().to_path_buf(), Some(backend), vec![path])),
+                        }
+                    } else if let Some(r) = repos.for_path(&path) {
+                        match groups.iter_mut().find(|(root, b, _)| b.is_none() && root == r.root()) {
+                            Some((_, _, mine)) => mine.push(path),
+                            None => groups.push((r.root().to_path_buf(), None, vec![path])),
+                        }
+                    } else {
+                        return Err(ide_core::IdeError::invalid("The selected files must belong to VCS repositories"));
+                    }
+                }
+                if groups.is_empty() {
+                    return Err(ide_core::IdeError::invalid("The selected files must belong to VCS repositories"));
                 }
                 let mut patch = String::new();
-                for (repo, paths) in groups {
-                    patch.push_str(&project.with_repo_at(Some(repo.root()), |r| {
-                        export_patch(r.create_patch(&paths, reverse)?, r.root(), base)
-                    })?);
+                for (root, backend, group_paths) in groups {
+                    let part = match backend {
+                        Some(b) => {
+                            let Some(svn) = as_svn(b.as_ref()) else {
+                                return Err(ide_core::IdeError::unavailable(
+                                    "create patch is not supported by this VCS backend",
+                                ));
+                            };
+                            export_patch(svn.create_patch(&group_paths, reverse)?, &root, base)?
+                        }
+                        None => project.with_repo_at(Some(&root), |r| {
+                            export_patch(r.create_patch(&group_paths, reverse)?, r.root(), base)
+                        })?,
+                    };
+                    patch.push_str(&part);
                 }
                 Ok(patch)
             }
             PatchSource::Staging { entries, reverse } => create_staging_patch(&project, entries, reverse, base),
-            PatchSource::Commits { commits, reverse } => project.with_repo_at(repo.as_deref(), |r| {
-                export_patch(r.create_commits_patch(&commits, reverse)?, r.root(), base)
+            PatchSource::Commits { commits, reverse } => project.with_backend_at(repo.as_deref(), |b| {
+                let patch = if let Some(git) = b.as_git() {
+                    git.create_commits_patch(&commits, reverse)?
+                } else if let Some(svn) = as_svn(b) {
+                    svn.create_commits_patch(&commits, reverse)?
+                } else {
+                    return Err(ide_core::IdeError::unavailable("create patch is not supported by this VCS backend"));
+                };
+                export_patch(patch, b.root(), base)
             }),
-            PatchSource::Revisions { before, after, paths } => project.with_repo_at(repo.as_deref(), |r| {
-                export_patch(r.create_revisions_patch(&before, &after, &paths)?, r.root(), base)
+            PatchSource::Revisions { before, after, paths } => project.with_backend_at(repo.as_deref(), |b| {
+                let patch = if let Some(git) = b.as_git() {
+                    git.create_revisions_patch(&before, &after, &paths)?
+                } else if let Some(svn) = as_svn(b) {
+                    svn.create_revisions_patch(&before, &after, &paths)?
+                } else {
+                    return Err(ide_core::IdeError::unavailable("create patch is not supported by this VCS backend"));
+                };
+                export_patch(patch, b.root(), base)
             }),
         }
     })
@@ -2961,9 +3315,20 @@ pub async fn vcs_pending_patch(
     const MAX_PATCH: usize = 1 << 20;
     let project = host.project(window)?;
     blocking(move || {
-        project.with_repo_at(repo.as_deref(), |r| {
-            let changes = r.pending_changes(&options, MAX_PATCH, &|path| project.vcs_encoding(path, None))?;
-            Ok(changes.into_iter().filter_map(|c| c.diff).collect())
+        project.with_backend_at(repo.as_deref(), |b| {
+            if let Some(git) = b.as_git() {
+                let changes = git.pending_changes(&options, MAX_PATCH, &|path| project.vcs_encoding(path, None))?;
+                Ok(changes.into_iter().filter_map(|c| c.diff).collect())
+            } else if let Some(svn) = as_svn(b) {
+                if options.stage.is_empty() {
+                    Ok(String::new())
+                } else {
+                    let paths: Vec<PathBuf> = options.stage.iter().map(|p| p.0.clone()).collect();
+                    svn.create_patch(&paths, false)
+                }
+            } else {
+                Ok(String::new())
+            }
         })
     })
     .await
@@ -3535,6 +3900,747 @@ pub async fn vcs_read_patch(host: &Host, window: &str, path: PathBuf) -> IdeResu
     .await
 }
 
+// ---- Subversion commands ----
+
+fn group_svn_paths(project: &Project, paths: &[PathBuf]) -> IdeResult<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        let Some(backend) = project.backend_of(path) else {
+            return Err(ide_core::IdeError::invalid("Path is not in a Subversion working copy"));
+        };
+        if as_svn(backend.as_ref()).is_none() {
+            return Err(ide_core::IdeError::invalid("Path is not in a Subversion working copy"));
+        }
+        match groups.iter_mut().find(|(root, _)| root == backend.root()) {
+            Some((_, mine)) => mine.push(path.clone()),
+            None => groups.push((backend.root().to_path_buf(), vec![path.clone()])),
+        }
+    }
+    Ok(groups)
+}
+
+/// Auto-detected `svn` executable (shown as the field placeholder in Settings › Subversion).
+#[command(trust = always)]
+pub fn vcs_detected_svn() -> Option<String> {
+    ide_vcs::detected_svn_executable().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Settings › Subversion › Test: runs `svn --version --quiet` on `path`, or on the auto-detected
+/// executable when `path` is empty.
+#[command(trust = trusted)]
+pub async fn vcs_svn_version(host: &Host, window: &str, path: String) -> IdeResult<GitExecutableInfo> {
+    host.require_trust(window)?;
+    tokio::task::spawn_blocking(move || {
+        let explicit = path.trim();
+        let exe = if explicit.is_empty() {
+            ide_vcs::detected_svn_executable()
+                .ok_or_else(|| ide_core::IdeError::unavailable("svn executable not found on PATH"))?
+        } else {
+            PathBuf::from(explicit)
+        };
+        let version = ide_vcs::svn_version(Some(&exe))?;
+        Ok(GitExecutableInfo { version, path: exe.to_string_lossy().into_owned() })
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
+/// Checks out a Subversion working copy (Get from Version Control › Subversion).
+/// Works without an open project.
+#[allow(clippy::too_many_arguments)]
+#[command(trust = always)]
+pub async fn vcs_svn_checkout(
+    host: &Host,
+    request: RequestId,
+    url: String,
+    dest: PathBuf,
+    revision: Option<String>,
+    depth: Option<SvnDepth>,
+    ignore_externals: bool,
+    on_output: Channel<String>,
+) -> IdeResult<()> {
+    let settings = host.global_settings.effective();
+    if !settings.vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable(
+            "Subversion integration is disabled in Settings › Version Control › Subversion",
+        ));
+    }
+    let cancel = host.begin_request(request);
+    let result = tokio::task::spawn_blocking(move || {
+        ide_vcs::svn_checkout(&url, &dest, revision.as_deref(), depth, ignore_externals, &cancel, &|line| {
+            let _ = on_output.send(line);
+        })
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+/// Offline `svn info --xml` of a Subversion working copy or item, or `None` if not SVN / Restricted Mode.
+#[command(trust = always)]
+pub async fn vcs_svn_info(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    path: Option<PathBuf>,
+) -> IdeResult<Option<SvnInfo>> {
+    let project = host.project(window)?;
+    blocking(move || {
+        if !project.is_trusted() || !project.svn_enabled() {
+            return Ok(None);
+        }
+        let backend = if let Some(target) = path.as_deref()
+            && repo.is_none()
+        {
+            project.backend_of(target)
+        } else {
+            project.backend_at(repo.as_deref())
+        };
+        let Some(svn) = backend.as_deref().and_then(as_svn) else {
+            return Ok(None);
+        };
+        svn.info(path.as_deref()).map(Some)
+    })
+    .await
+}
+
+/// Local `svn proplist --xml --verbose` of `path`, or empty if `path` is not in an SVN working copy.
+#[command(trust = always)]
+pub async fn vcs_svn_proplist(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<SvnProperty>> {
+    let project = host.project(window)?;
+    blocking(move || {
+        if !project.is_trusted() || !project.svn_enabled() {
+            return Ok(Vec::new());
+        }
+        let backend = project.backend_of(&path);
+        let Some(svn) = backend.as_deref().and_then(as_svn) else {
+            return Ok(Vec::new());
+        };
+        svn.proplist(&path)
+    })
+    .await
+}
+
+/// Working vs BASE Subversion properties of `path`.
+#[command(trust = always)]
+pub async fn vcs_svn_proplist_diff(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<SvnPropertyDiff>> {
+    let project = host.project(window)?;
+    blocking(move || {
+        if !project.is_trusted() || !project.svn_enabled() {
+            return Ok(Vec::new());
+        }
+        let backend = project.backend_of(&path);
+        let Some(svn) = backend.as_deref().and_then(as_svn) else {
+            return Ok(Vec::new());
+        };
+        svn.proplist_diff(&path)
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_update(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+    options: SvnUpdateOptions,
+    on_output: Channel<String>,
+) -> IdeResult<SvnUpdateResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let ignore_externals =
+        options.ignore_externals.unwrap_or_else(|| project.settings.effective().vcs.svn.ignore_externals);
+    let cancel = host.begin_project_request(window, request);
+    let p = project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let out = |line: String| {
+            let _ = on_output.send(line);
+        };
+        let path_bufs: Option<Vec<PathBuf>> = options.paths.map(|v| v.into_iter().map(|p| p.0).collect());
+        let res = p.with_svn_recorded(repo.as_deref(), Some("Subversion update"), |s| {
+            s.update(
+                path_bufs.as_deref(),
+                options.revision.as_deref(),
+                options.depth,
+                options.set_depth,
+                ignore_externals,
+                options.force,
+                &cancel,
+                &out,
+            )
+        });
+        if res.is_ok() {
+            p.vcs_changed();
+        }
+        res
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+#[command(trust = trusted)]
+pub async fn vcs_svn_cleanup(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    path: Option<PathBuf>,
+    remove_unversioned: bool,
+    remove_ignored: bool,
+    include_externals: bool,
+    vacuum_pristines: bool,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_recorded(repo.as_deref(), Some("Subversion cleanup"), |s| {
+            s.cleanup(path.as_deref(), remove_unversioned, remove_ignored, include_externals, vacuum_pristines)
+        });
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_switch(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+    options: SvnSwitchOptions,
+    on_output: Channel<String>,
+) -> IdeResult<String> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let p = project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let out = |line: String| {
+            let _ = on_output.send(line);
+        };
+        let res = p.with_svn_recorded(repo.as_deref(), Some("Subversion switch"), |s| {
+            s.switch(
+                &options.url,
+                options.revision.as_deref(),
+                options.depth,
+                options.set_depth,
+                options.ignore_ancestry,
+                options.force,
+                options.path.as_ref().map(|p| p.0.as_path()),
+                &cancel,
+                &out,
+            )
+        });
+        if res.is_ok() {
+            p.vcs_changed();
+        }
+        res
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+#[command(trust = trusted)]
+pub async fn vcs_svn_branch_or_tag(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+    source: SvnCopySource,
+    destination_url: String,
+    message: String,
+    switch_to: bool,
+    on_output: Channel<String>,
+) -> IdeResult<String> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let p = project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let out = |line: String| {
+            let _ = on_output.send(line);
+        };
+        let res = p.with_svn_recorded(repo.as_deref(), switch_to.then_some("Subversion switch"), |s| {
+            s.branch_or_tag(source, &destination_url, &message, switch_to, &cancel, &out)
+        });
+        if res.is_ok() {
+            p.vcs_changed();
+        }
+        res
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_merge(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+    options: SvnMergeOptions,
+    on_output: Channel<String>,
+) -> IdeResult<SvnMergeResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let p = project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let out = |line: String| {
+            let _ = on_output.send(line);
+        };
+        let dry_run = options.dry_run;
+        let recorded = (!dry_run).then_some("Subversion merge");
+        let res = p.with_svn_recorded(repo.as_deref(), recorded, |s| {
+            s.merge(
+                &options.source_url,
+                options.revisions.as_deref(),
+                options.reintegrate,
+                dry_run,
+                options.record_only,
+                options.ignore_ancestry,
+                options.force,
+                options.ignore_whitespace.as_deref(),
+                options.target_path.as_ref().map(|p| p.0.as_path()),
+                &cancel,
+                &out,
+            )
+        });
+        if !dry_run && res.is_ok() {
+            p.vcs_changed();
+        }
+        res
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_relocate(host: &Host, window: &str, repo: Option<PathBuf>, to_url: String) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_at(repo.as_deref(), |s| s.relocate(&to_url));
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_list_branches(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+) -> IdeResult<SvnBranchLayout> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let branch_configs = project.settings.effective().vcs.svn.branch_configurations;
+    let result = blocking(move || {
+        project.with_svn_at(repo.as_deref(), |s| {
+            let repo_root = s.root();
+            let norm = ide_core::ipc_path::to_ipc(repo_root);
+            let rel = repo_root.strip_prefix(&project.root).ok().map(|r| {
+                let s = ide_core::ipc_path::to_ipc(r);
+                if s.is_empty() { ".".to_owned() } else { s }
+            });
+            let cfg = branch_configs
+                .get(&norm)
+                .or_else(|| rel.as_deref().and_then(|k| branch_configs.get(k)))
+                .or_else(|| (repo_root == project.root).then(|| branch_configs.get(".")).flatten());
+            s.list_branches_with_config(cfg, &cancel)
+        })
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_incoming(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+) -> IdeResult<Vec<SvnIncomingChange>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = blocking(move || project.with_svn_at(repo.as_deref(), |s| s.incoming(&cancel))).await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_lock(
+    host: &Host,
+    window: &str,
+    paths: Vec<PathBuf>,
+    message: Option<String>,
+    force: bool,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let groups = group_svn_paths(&project, &paths)?;
+        for (root, group_paths) in groups {
+            project.with_svn_at(Some(&root), |s| s.lock(&group_paths, message.as_deref(), force))?;
+        }
+        project.vcs_changed();
+        Ok(())
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_unlock(host: &Host, window: &str, paths: Vec<PathBuf>, force: bool) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let groups = group_svn_paths(&project, &paths)?;
+        for (root, group_paths) in groups {
+            project.with_svn_at(Some(&root), |s| s.unlock(&group_paths, force))?;
+        }
+        project.vcs_changed();
+        Ok(())
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_propset(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    name: String,
+    value: String,
+    recursive: bool,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_of(&path, |s| s.propset(&path, &name, &value, recursive));
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_propdel(host: &Host, window: &str, path: PathBuf, name: String, recursive: bool) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_of(&path, |s| s.propdel(&path, &name, recursive));
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_eligible_revisions(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    source_url: String,
+    request: RequestId,
+) -> IdeResult<Vec<SvnEligibleRevision>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result =
+        blocking(move || project.with_svn_at(repo.as_deref(), |s| s.eligible_revisions(&source_url, &cancel))).await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_revert_revision(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    request: RequestId,
+    revision: String,
+    on_output: Channel<String>,
+) -> IdeResult<SvnMergeResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let p = project.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let out = |line: String| {
+            let _ = on_output.send(line);
+        };
+        let res = p.with_svn_recorded(repo.as_deref(), Some("Subversion revert revision"), |s| {
+            s.revert_revision(&revision, &cancel, &out)
+        });
+        if res.is_ok() {
+            p.vcs_changed();
+        }
+        res
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_ignore_pattern(host: &Host, window: &str, dir: PathBuf, pattern: String) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_of(&dir, |s| s.add_ignore_pattern(&dir, &pattern));
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_edit_rev_message(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    revision: String,
+    message: String,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || project.with_svn_at(repo.as_deref(), |s| s.edit_revision_message(&revision, &message))).await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_get_file_revision(host: &Host, window: &str, path: PathBuf, revision: String) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        let res = project.with_svn_of(&path, |s| {
+            project.backend_recorded(s, Some("Get Revision"), |_| s.get_file_at_revision(&path, &revision))
+        });
+        if res.is_ok() {
+            project.vcs_changed();
+        }
+        res
+    })
+    .await
+}
+
+#[command(trust = always)]
+pub async fn vcs_svn_list_url(
+    host: &Host,
+    request: RequestId,
+    url: String,
+    revision: Option<String>,
+) -> IdeResult<Vec<SvnRemoteEntry>> {
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    let cancel = host.begin_request(request);
+    let result = tokio::task::spawn_blocking(move || ide_vcs::svn_list_url(&url, revision.as_deref(), &cancel))
+        .await
+        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = always)]
+pub async fn vcs_svn_cat_url(
+    host: &Host,
+    request: RequestId,
+    url: String,
+    revision: Option<String>,
+) -> IdeResult<String> {
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    let cancel = host.begin_request(request);
+    let result = tokio::task::spawn_blocking(move || ide_vcs::svn_cat_url(&url, revision.as_deref(), &cancel))
+        .await
+        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+#[command(trust = always)]
+pub async fn vcs_svn_export(
+    host: &Host,
+    request: RequestId,
+    source: String,
+    dest: PathBuf,
+    revision: Option<String>,
+    depth: SvnDepth,
+    ignore_externals: bool,
+    on_output: Channel<String>,
+) -> IdeResult<()> {
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    let cancel = host.begin_request(request);
+    let result = tokio::task::spawn_blocking(move || {
+        ide_vcs::svn_export(&source, &dest, revision.as_deref(), depth, ignore_externals, &cancel, &|line| {
+            let _ = on_output.send(line);
+        })
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_mark_resolved(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let groups = group_svn_paths(&project, &paths)?;
+        for (root, group_paths) in groups {
+            project.with_svn_at(Some(&root), |s| s.mark_resolved(&group_paths))?;
+        }
+        project.vcs_changed();
+        Ok(())
+    })
+    .await
+}
+
+#[command(trust = always)]
+pub async fn vcs_svn_compare_with_url(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    target_path: Option<PathBuf>,
+    branch_url: String,
+    request: RequestId,
+) -> IdeResult<Vec<ChangedFile>> {
+    let project = host.project(window)?;
+    let cancel = host.begin_request(request);
+    let cancel_inner = cancel.clone();
+    let result = blocking(move || {
+        if !project.is_trusted() || !project.svn_enabled() {
+            return Ok(Vec::new());
+        }
+        let backend = project.backend_at(repo.as_deref());
+        let Some(svn) = backend.as_deref().and_then(as_svn) else {
+            return Ok(Vec::new());
+        };
+        let target = target_path.as_deref().unwrap_or_else(|| svn.root());
+        svn.compare_with_url(target, &branch_url, &cancel_inner)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_remote_mkdir(host: &Host, window: &str, url: String, message: String) -> IdeResult<String> {
+    host.require_trust(window)?;
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    tokio::task::spawn_blocking(move || ide_vcs::svn_remote_mkdir(&url, &message))
+        .await
+        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_remote_delete(host: &Host, window: &str, url: String, message: String) -> IdeResult<String> {
+    host.require_trust(window)?;
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    tokio::task::spawn_blocking(move || ide_vcs::svn_remote_delete(&url, &message))
+        .await
+        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_svn_remote_copy(
+    host: &Host,
+    window: &str,
+    source_url: String,
+    target_url: String,
+    revision: Option<String>,
+    message: String,
+) -> IdeResult<String> {
+    host.require_trust(window)?;
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    tokio::task::spawn_blocking(move || {
+        ide_vcs::svn_remote_copy(&source_url, &target_url, revision.as_deref(), &message)
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
+#[command(trust = always)]
+pub async fn vcs_svn_remote_log(
+    host: &Host,
+    request: RequestId,
+    url: String,
+    revision: Option<String>,
+    limit: u32,
+) -> IdeResult<Vec<Commit>> {
+    if !host.global_settings.effective().vcs.svn.enabled {
+        return Err(ide_core::IdeError::unavailable("Subversion integration is disabled"));
+    }
+    let cancel = host.begin_request(request);
+    let result =
+        tokio::task::spawn_blocking(move || ide_vcs::svn_remote_log(&url, revision.as_deref(), limit, &cancel))
+            .await
+            .map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+    host.end_request(request);
+    result
+}
+
+#[command(trust = always)]
+pub async fn vcs_svn_clear_auth_cache(host: &Host) -> IdeResult<u32> {
+    let dir = host.global_settings.read_effective(|s| s.vcs.svn.config_dir.trim().to_owned());
+    tokio::task::spawn_blocking(move || ide_vcs::clear_auth_cache((!dir.is_empty()).then(|| Path::new(&dir))))
+        .await
+        .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
+#[command(trust = always)]
+pub fn vcs_svn_default_config_dir() -> String {
+    ide_vcs::default_svn_config_dir().to_string_lossy().into_owned()
+}
+
 ide_command::domain!(
     vcs_commands:
     vcs_add_to_ignore,
@@ -3652,6 +4758,41 @@ ide_command::domain!(
     vcs_extract_commit_changes,
     vcs_roots,
     vcs_detected_roots,
+    vcs_detected_root_entries,
+    vcs_detected_svn,
+    vcs_svn_version,
+    vcs_svn_checkout,
+    vcs_svn_info,
+    vcs_svn_proplist,
+    vcs_svn_proplist_diff,
+    vcs_svn_update,
+    vcs_svn_cleanup,
+    vcs_svn_switch,
+    vcs_svn_branch_or_tag,
+    vcs_svn_merge,
+    vcs_svn_relocate,
+    vcs_svn_list_branches,
+    vcs_svn_incoming,
+    vcs_svn_lock,
+    vcs_svn_unlock,
+    vcs_svn_propset,
+    vcs_svn_propdel,
+    vcs_svn_eligible_revisions,
+    vcs_svn_revert_revision,
+    vcs_svn_ignore_pattern,
+    vcs_svn_edit_rev_message,
+    vcs_svn_get_file_revision,
+    vcs_svn_list_url,
+    vcs_svn_cat_url,
+    vcs_svn_export,
+    vcs_svn_mark_resolved,
+    vcs_svn_compare_with_url,
+    vcs_svn_remote_mkdir,
+    vcs_svn_remote_delete,
+    vcs_svn_remote_copy,
+    vcs_svn_remote_log,
+    vcs_svn_clear_auth_cache,
+    vcs_svn_default_config_dir,
     vcs_shelf_delete,
     vcs_shelf_diff,
     vcs_shelf_import,

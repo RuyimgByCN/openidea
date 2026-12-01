@@ -28,7 +28,7 @@ import { workingText } from "./commitContents";
 import { analyzeCommit, problemCounts } from "./commitAnalysis";
 import { baseName, effectiveKind, relTo, repoLabel, rootOf, stripSlash } from "./model";
 import { logConsole } from "./ops";
-import { useVcs } from "./store";
+import { baseRevisionFor, useVcs } from "./store";
 import { commitTodoRules, todoCheckResult, todosForCommit } from "./commitTodo";
 import { commitTestSelection, runCommitTests } from "./commitTests";
 import { stopPendingPostCommitTests } from "./postCommitChecks";
@@ -89,7 +89,7 @@ async function changedTextEdits(
   let selected: LineHunk[] = [];
   let edits = formatting ? guardTextEdits(text, await run(), guard) : await run();
   if (!whole) {
-    base = (await call(commands.vcsFileAt(renamedFromPath(file) ?? path, "HEAD"))) ?? "";
+    base = (await call(commands.vcsFileAt(renamedFromPath(file) ?? path, baseRevisionFor(path)))) ?? "";
     hunks = await commands.vcsDiffHunks(base, text);
     selected = partial ? hunks.filter((h) => partial.hunks.some((want) => sameHunk(want, h))) : hunks;
     if (partial && selected.length !== partial.hunks.length) return null;
@@ -242,7 +242,7 @@ async function preparePartialModifications(file: FileStatus, partial: PartialCom
   const [text, current, head] = await Promise.all([
     call(commands.vcsPreviewPartialCommit(partial)),
     workingText(path),
-    call(commands.vcsFileAt(path, "HEAD")),
+    call(commands.vcsFileAt(path, baseRevisionFor(path))),
   ]);
   if (current === null || head === null || !isCurrent()) return;
   const before = text.replace(/\r\n?/g, "\n");

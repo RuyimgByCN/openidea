@@ -246,7 +246,7 @@ impl Host {
         let host = Self {
             plugin_host: RwLock::default(),
             local_database_tunnels: false,
-            vcs_providers: Vec::new(),
+            vcs_providers: vec![Arc::new(ide_vcs::SvnProvider)],
             mcp_executable: Arc::default(),
             mcp: Default::default(),
             diagnostics,
@@ -301,6 +301,7 @@ impl Host {
         host.apply_proxy();
         host.apply_added_jdks();
         host.apply_git_executable();
+        host.apply_svn_config();
         // Before any project starts jdtls; the deleting itself can take a while.
         let unused =
             ide_sdk::jdtls_workspaces::take_unused(&host.local_data_dir, ide_sdk::jdtls_workspaces::UNUSED_FOR);
@@ -842,6 +843,42 @@ impl Host {
             Ok(())
         } else {
             Err(ide_core::IdeError::unavailable("Git integration is disabled in Settings › Version Control › Git"))
+        }
+    }
+
+    pub fn apply_svn_executable(&self) {
+        self.apply_svn_config();
+    }
+
+    pub fn apply_svn_config(&self) {
+        let svn = self.global_settings.read_effective(|s| s.vcs.svn.clone());
+        let exe = svn.executable.trim().to_owned();
+        ide_vcs::set_default_svn_executable((!exe.is_empty()).then(|| Path::new(&exe)));
+        let config_dir = svn.config_dir.trim().to_owned();
+        ide_vcs::set_default_svn_config(ide_vcs::SvnCliConfig {
+            config_dir: (!config_dir.is_empty()).then(|| PathBuf::from(config_dir)),
+            trust_server_cert: svn.trust_server_cert,
+            http_timeout: Some(svn.http_timeout),
+        });
+    }
+
+    /// Settings › Version Control › Subversion › Enable Subversion integration, as it applies
+    /// to `window` (its project's effective value, the global one without a project).
+    pub fn svn_enabled(&self, window: &str) -> bool {
+        match self.project(window) {
+            Ok(project) => project.svn_enabled(),
+            Err(_) => self.global_settings.read_effective(|s| s.vcs.svn.enabled),
+        }
+    }
+
+    /// Fails while Subversion integration is switched off for `window`.
+    pub fn ensure_svn_enabled(&self, window: &str) -> IdeResult<()> {
+        if self.svn_enabled(window) {
+            Ok(())
+        } else {
+            Err(ide_core::IdeError::unavailable(
+                "Subversion integration is disabled in Settings › Version Control › Subversion",
+            ))
         }
     }
 }

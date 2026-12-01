@@ -2,7 +2,7 @@ import type { FileStatus } from "@/bindings";
 import { renamedFromPath } from "./changes";
 import type { DiffData, DiffSide } from "./diffInput";
 import { isIntentToAdd } from "./staging";
-import { existsOnDisk, repoOf, useVcs } from "./store";
+import { baseRevisionFor, existsOnDisk, repoOf, useVcs } from "./store";
 
 export const SHOW_THREE_SIDE_DIFF = "vcs.showThreeSideDiff";
 
@@ -26,9 +26,10 @@ export function stagingVersions(file: FileStatus): (DiffData & { middle: DiffSid
     file.staged !== "deleted" &&
     file.unstaged !== "conflicted" &&
     file.staged !== "conflicted";
+  const baseRev = baseRevisionFor(path);
   return {
     path,
-    left: hasHead ? { type: "rev", rev: "HEAD", path: oldPath, label: "HEAD" } : absent("HEAD"),
+    left: hasHead ? { type: "rev", rev: baseRev, path: oldPath, label: baseRev } : absent(baseRev),
     middle: hasIndex
       ? {
           type: "rev",

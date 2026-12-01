@@ -30,8 +30,8 @@ import {
 import {
   clearProjectViewLead,
   getFileDecoration,
-  gitMenuItems,
   menuGroupItems,
+  vcsSubmenu,
   notifications,
   openFileExternally,
   opensExternally,
@@ -1098,10 +1098,7 @@ export class EditorController implements SlotHost {
             openInMenu(slot.model.path, selectedLineContext(view.state)),
             { kind: "separator" },
             localHistoryMenu(slot.model.path),
-            {
-              label: "Git",
-              submenu: gitMenuItems({ paths: [slot.model.path], file: true, ignore: true, editorSelection: true }),
-            },
+            vcsSubmenu({ paths: [slot.model.path], file: true, ignore: true, editorSelection: true }),
             { kind: "separator" },
             {
               kind: "action",
@@ -2708,9 +2705,7 @@ export class EditorController implements SlotHost {
             openInMenu(path),
             { kind: "separator" },
             localHistoryMenu(path),
-            ...(inProject
-              ? ([{ label: "Git", submenu: gitMenuItems({ paths: [path], file: true, ignore: true }) }] as MenuItem[])
-              : []),
+            ...(inProject ? ([vcsSubmenu({ paths: [path], file: true, ignore: true })] as MenuItem[]) : []),
             { kind: "separator" },
             { kind: "action", action: "diff.compareWith", arg: path, label: "Compare With…" },
             { kind: "action", action: "diff.compareWithClipboard", arg: { path }, label: "Compare with Clipboard" },

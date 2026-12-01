@@ -46,6 +46,8 @@ export interface VcsState {
   heads: Record<string, RepoHead>;
   /** Root → the version control system holding it (Git unless a non-Git backend found it). */
   kinds: Record<string, VcsKind>;
+  /** Subversion root → URL and working copy revision string. */
+  svnInfos: Record<string, { url?: string; revision?: string }>;
   /** The selected repository's root (branch widget, log, push…). */
   repo: string | null;
   status: FileStatus[];
@@ -81,6 +83,7 @@ const initial: VcsState = {
   operations: {},
   heads: {},
   kinds: {},
+  svnInfos: {},
   repo: null,
   status: [],
   resolvedConflicts: new Set(),
@@ -149,6 +152,44 @@ export function repoOf(path: string, roots: readonly string[] = useVcs.getState(
 /** Repository name for display. */
 export function repoName(root: string): string {
   return repoLabel(root, useVcs.getState().root);
+}
+
+/** Backend kind of `root` (defaults to `"git"` while unknown). */
+export function repoKind(root?: string | null, state: VcsState = useVcs.getState()): VcsKind {
+  return kindOf(state, root ?? state.repo ?? state.roots[0]);
+}
+
+/** Backend kind of the repository containing `path`, or null if outside every repository. */
+export function repoKindOf(path: string, state: VcsState = useVcs.getState()): VcsKind | null {
+  const root = rootOf(path, state.roots);
+  return root ? (state.kinds[root] ?? "git") : null;
+}
+
+export function gitRoots(state: VcsState = useVcs.getState()): string[] {
+  return state.roots.filter((r) => (state.kinds[r] ?? "git") === "git");
+}
+
+export function svnRoots(state: VcsState = useVcs.getState()): string[] {
+  return state.roots.filter((r) => state.kinds[r] === "subversion");
+}
+
+export function hasGitRepos(state: VcsState = useVcs.getState()): boolean {
+  return state.roots.some((r) => (state.kinds[r] ?? "git") === "git");
+}
+
+export function hasSvnRepos(state: VcsState = useVcs.getState()): boolean {
+  return state.roots.some((r) => state.kinds[r] === "subversion");
+}
+
+export function isSvnOnly(state: VcsState = useVcs.getState()): boolean {
+  return hasSvnRepos(state) && !hasGitRepos(state);
+}
+
+/** Base revision token for comparing against local/index state (`BASE` offline pristine in SVN, `HEAD` in Git). */
+export function baseRevisionFor(path?: string | null): "BASE" | "HEAD" {
+  const state = useVcs.getState();
+  const kind = path ? (repoKindOf(path, state) ?? repoKind(state.repo, state)) : repoKind(state.repo, state);
+  return kind === "subversion" ? "BASE" : "HEAD";
 }
 
 /**
@@ -285,10 +326,13 @@ export function refreshNow(): Promise<void> {
     useVcs.setState({ loading: true });
     try {
       const s = useVcs.getState();
+      const targetKind = kindOf(s, s.repo ?? s.roots[0]);
       const scoped = Promise.all([
         call(commands.vcsBranchInfo(s.repo)),
-        s.branchesLoaded ? call(commands.vcsBranches(s.repo)) : Promise.resolve(s.branches),
-        s.stashesLoaded ? call(commands.vcsStashes(s.repo)) : Promise.resolve(s.stashes),
+        s.branchesLoaded && targetKind !== "subversion"
+          ? call(commands.vcsBranches(s.repo))
+          : Promise.resolve(s.branches),
+        s.stashesLoaded && targetKind !== "subversion" ? call(commands.vcsStashes(s.repo)) : Promise.resolve(s.stashes),
       ]).then(
         (values) => ({ values }),
         (error: unknown) => ({ error }),
@@ -307,6 +351,9 @@ export function refreshNow(): Promise<void> {
         setContext("vcsAvailable", false);
         setContext("vcsKind", "git");
         setContext("vcsAnyGit", true);
+        setContext("vcsHasGit", false);
+        setContext("vcsHasSvn", false);
+        setContext("vcsIsSvnOnly", false);
         setContext("vcsShallowRepositories", "");
         setContext("vcsLfsRepositories", false);
         setContext("vcsUninitializedSubmodules", false);
@@ -387,20 +434,28 @@ export function refreshNow(): Promise<void> {
       const branchRoots = Object.fromEntries(activeRoots.map((r) => [r.root, r.branchRoot]));
       const sameBranchRoots = sameRoots && roots.every((root) => branchRoots[root] === s.branchRoots[root]);
       const kinds = Object.fromEntries(vcsRoots.map((r) => [r.root, r.kind]));
+      const svnInfos = Object.fromEntries(
+        activeRoots
+          .filter((r) => r.kind === "subversion")
+          .map((r) => [r.root, { url: r.svnUrl ?? undefined, revision: r.svnRevision ?? undefined }]),
+      );
       useVcs.setState({
         unavailableRoots: nextUnavailable,
         operations,
         heads,
         kinds,
+        svnInfos,
         resolvedConflicts,
         branchRoots: sameBranchRoots ? s.branchRoots : branchRoots,
       });
       if (repo !== s.repo || !sameRoots) useVcs.setState({ roots: sameRoots ? s.roots : roots, repo });
+      const hasGit = vcsRoots.some((r) => r.kind === "git");
+      const hasSvn = vcsRoots.some((r) => r.kind === "subversion");
       setContext("vcsKind", kindOf({ kinds }, repo));
-      setContext(
-        "vcsAnyGit",
-        vcsRoots.some((r) => r.kind === "git"),
-      );
+      setContext("vcsAnyGit", hasGit);
+      setContext("vcsHasGit", hasGit);
+      setContext("vcsHasSvn", hasSvn);
+      setContext("vcsIsSvnOnly", hasSvn && !hasGit);
       setContext(
         "vcsLfsRepositories",
         activeRoots.some((r) => r.lfs),
@@ -561,6 +616,10 @@ export async function loadBranches(): Promise<Branch[]> {
   if (roots.length === 0 && unavailableRoots.length > 0) return [];
   const gen = projectGeneration;
   const repo = currentRepo();
+  if (repoKind(repo) === "subversion") {
+    if (gen === projectGeneration && repo === currentRepo()) useVcs.setState({ branches: [], branchesLoaded: true });
+    return [];
+  }
   const branches = await call(commands.vcsBranches(repo));
   if (gen === projectGeneration && repo === currentRepo() && useVcs.getState().roots.length > 0) {
     useVcs.setState({ branches, branchesLoaded: true });
@@ -573,6 +632,10 @@ export async function loadStashes(): Promise<Stash[]> {
   if (roots.length === 0 && unavailableRoots.length > 0) return [];
   const gen = projectGeneration;
   const repo = currentRepo();
+  if (repoKind(repo) === "subversion") {
+    if (gen === projectGeneration && repo === currentRepo()) useVcs.setState({ stashes: [], stashesLoaded: true });
+    return [];
+  }
   const stashes = await call(commands.vcsStashes(repo));
   if (gen === projectGeneration && repo === currentRepo() && useVcs.getState().roots.length > 0) {
     useVcs.setState({ stashes, stashesLoaded: true });
@@ -605,7 +668,7 @@ export function installVcsStore(): () => void {
   });
   const onProject = () => {
     const project = useProject.getState().project;
-    const available = !!project?.isGit;
+    const available = !!(project?.hasVcs || project?.isGit || project?.isSvn);
     const root = project?.root ?? null;
     if (useVcs.getState().root === root && useVcs.getState().available === available) return;
     projectGeneration++;
@@ -613,8 +676,11 @@ export function installVcsStore(): () => void {
     pendingPaths.clear();
     useVcs.setState({ ...initial, available, root, version: useVcs.getState().version + 1 });
     setContext("vcsAvailable", available);
-    setContext("vcsKind", "git");
-    setContext("vcsAnyGit", true);
+    setContext("vcsKind", project?.isSvn && !project?.isGit ? "subversion" : "git");
+    setContext("vcsAnyGit", !!project?.isGit || !project?.isSvn);
+    setContext("vcsHasGit", !!project?.isGit);
+    setContext("vcsHasSvn", !!project?.isSvn);
+    setContext("vcsIsSvnOnly", !!project?.isSvn && !project?.isGit);
     setContext("vcsShallowRepositories", "");
     setContext("vcsLfsRepositories", false);
     setContext("vcsUninitializedSubmodules", false);
@@ -630,15 +696,15 @@ export function installVcsStore(): () => void {
     if (useVcs.getState().available) scheduleRefresh(200);
     else void discoverRoots();
   });
-  // `.git/**` internals show up through other watchers too; refreshing status
-  // on those alone rewrites `.git/index` and re-triggers this handler.
+  // `.git/**` / `.svn/**` internals show up through other watchers too; refreshing status
+  // on those alone rewrites metadata and re-triggers this handler.
   const offFs = onIdeEvent("fsChanged", (e) => {
     // Ignore-rule changes re-filter every path: only a full status answers for them.
     if (e.ignoreRules?.length) {
       scheduleRefresh(250);
       return;
     }
-    const changed = [...e.created, ...e.modified, ...e.removed].filter((p) => !/(^|[/\\])\.git([/\\]|$)/.test(p));
+    const changed = [...e.created, ...e.modified, ...e.removed].filter((p) => !/(^|[/\\])\.(git|svn)([/\\]|$)/.test(p));
     if (changed.length) schedulePathsRefresh(changed, 250);
   });
   const offSettings = onWorkflowSettingsChange(
@@ -661,6 +727,9 @@ export function installVcsStore(): () => void {
     offVcs();
     offFs();
     setContext("vcsAvailable", false);
+    setContext("vcsHasGit", false);
+    setContext("vcsHasSvn", false);
+    setContext("vcsIsSvnOnly", false);
     setContext("vcsFetchDisabled", false);
     setContext("vcsShallowRepositories", "");
     setContext("vcsLfsRepositories", false);

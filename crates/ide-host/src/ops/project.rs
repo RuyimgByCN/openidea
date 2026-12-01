@@ -17,6 +17,10 @@ pub struct ProjectInfo {
     #[serde(default)]
     pub display_name: String,
     pub is_git: bool,
+    #[serde(default)]
+    pub is_svn: bool,
+    #[serde(default)]
+    pub has_vcs: bool,
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<ide_workspace::workspace::Workspace>,
@@ -35,6 +39,10 @@ pub fn info(project: &Project) -> ProjectInfo {
         custom.to_owned()
     };
     let workspace = ide_workspace::workspace::Workspace::load(&project.root).ok().flatten();
+    let is_git = !project.repos.read().is_empty();
+    let backends = project.backends();
+    let is_svn = backends.iter().any(|b| b.kind() == ide_vcs::VcsKind::Subversion);
+    let has_vcs = is_git || !backends.is_empty();
     ProjectInfo {
         trusted: project.is_trusted(),
         display_name: workspace
@@ -42,7 +50,9 @@ pub fn info(project: &Project) -> ProjectInfo {
             .map(|w| w.display_name(&project.root, &primary))
             .unwrap_or_else(|| primary.clone()),
         name: workspace.as_ref().filter(|w| w.is_container(&project.root)).map(|w| w.name.clone()).unwrap_or(primary),
-        is_git: !project.repos.read().is_empty(),
+        is_git,
+        is_svn,
+        has_vcs,
         settings,
         root: project.root.clone().into(),
         workspace,
@@ -437,12 +447,14 @@ pub fn set_settings(
             }
         });
     }
-    // Directory Mappings and Enable Git integration change which repositories the project has.
+    // Directory Mappings and Enable Git / Subversion integration change which repositories the project has.
     if key == "vcs"
         || key == "vcs.mappings"
         || key.starts_with("vcs.mappings.")
         || key == "vcs.git"
         || key == "vcs.git.enabled"
+        || key == "vcs.svn"
+        || key == "vcs.svn.enabled"
     {
         let affected = affected();
         host.runtime.spawn_blocking(move || {
@@ -459,6 +471,9 @@ pub fn set_settings(
     }
     if key == "vcs" || key == "vcs.git" || key == "vcs.git.executable" {
         host.apply_git_executable();
+    }
+    if key == "vcs" || key == "vcs.svn" || key.starts_with("vcs.svn.") {
+        host.apply_svn_config();
     }
     if key == "vcs" || key == "vcs.github" || key.starts_with("vcs.github.") {
         let affected = affected();

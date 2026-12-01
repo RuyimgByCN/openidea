@@ -58,6 +58,12 @@ impl MetadataWatch {
     /// Watches the metadata of `repos` that the project watcher of `covered` doesn't report:
     /// git directories outside it, and submodule git directories (`.git/modules/…`) inside it.
     pub fn set_repos(&self, repos: &[Arc<Repo>], covered: &Path) {
+        self.set_repos_and_extra(repos, &[], covered);
+    }
+
+    /// Watches Git repository metadata plus extra top-level metadata directories (e.g. outside
+    /// `.svn` dirs) that the project watcher of `covered` doesn't report.
+    pub fn set_repos_and_extra(&self, repos: &[Arc<Repo>], extra_dirs: &[PathBuf], covered: &Path) {
         let covered = dunce::canonicalize(covered).unwrap_or_else(|_| covered.to_path_buf());
         let mut wanted = BTreeMap::new();
         for repo in repos {
@@ -68,6 +74,13 @@ impl MetadataWatch {
                 {
                     wanted.insert(dir, top_level);
                 }
+            }
+        }
+        for dir in extra_dirs {
+            if let Ok(dir) = dunce::canonicalize(dir)
+                && !watched_by_project(&covered, &dir)
+            {
+                wanted.insert(dir, true);
             }
         }
         let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,7 +113,9 @@ fn is_metadata(dirs: &BTreeMap<PathBuf, bool>, path: &Path) -> bool {
         return false;
     }
     dirs.iter().any(|(dir, top_level)| match path.strip_prefix(dir) {
-        Ok(rest) if *top_level => rest.to_str().is_some_and(|r| matches!(r, "HEAD" | "index" | "packed-refs")),
+        Ok(rest) if *top_level => {
+            rest.to_str().is_some_and(|r| matches!(r, "HEAD" | "index" | "packed-refs" | "wc.db"))
+        }
         Ok(rest) => !rest.as_os_str().is_empty(),
         Err(_) => false,
     })

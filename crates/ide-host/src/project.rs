@@ -2,7 +2,7 @@
 //! watchers and the per-project services, opened by [`crate::Host::open_project`].
 
 use crate::Host;
-use ide_core::workflow_settings::VcsMappings;
+use ide_core::workflow_settings::{VcsMappingKind, VcsMappings};
 use ide_core::{CancellationToken, IdeError, IdeEvent, IdeResult, LanguageId, SharedSink};
 use ide_index::ProjectIndex;
 use ide_language::{FileTypes, LanguageRegistry, SyntaxCache};
@@ -478,8 +478,9 @@ impl Host {
             let build_cache = build_cache.clone();
             let notify_watch_exhausted = notify_watch_exhausted.clone();
             let watcher_weak = watcher_weak.clone();
-            let (backends, vcs_providers, backend_scan) =
-                (backends.clone(), vcs_providers.clone(), backend_scan.clone());
+            let (backends, vcs_providers, backend_scan, repos) =
+                (backends.clone(), vcs_providers.clone(), backend_scan.clone(), repos.clone());
+            let git_metadata = git_metadata.clone();
             let markers: Vec<String> = vcs_providers.iter().filter_map(|p| p.marker().map(str::to_owned)).collect();
             Watcher::start(
                 &root.clone(),
@@ -634,8 +635,14 @@ impl Host {
                             .any(|d| !known.iter().any(|r| r == d) && markers.iter().any(|m| d.join(m).exists()));
                         let gone = batch.removed.iter().any(|p| known.iter().any(|r| r.starts_with(p)));
                         if appeared || gone {
-                            let (backends, providers, lock, trust) =
-                                (backends.clone(), vcs_providers.clone(), backend_scan.clone(), trusted.clone());
+                            let (backends, providers, lock, trust, repos, git_metadata) = (
+                                backends.clone(),
+                                vcs_providers.clone(),
+                                backend_scan.clone(),
+                                trusted.clone(),
+                                repos.clone(),
+                                git_metadata.clone(),
+                            );
                             let (root, settings, sink, cache) =
                                 (root.clone(), settings.clone(), sink.clone(), build_cache.clone());
                             let rescan = move || {
@@ -644,6 +651,8 @@ impl Host {
                                     providers: &providers,
                                     lock: &lock,
                                     trusted: &trust,
+                                    repos: Some(&repos),
+                                    git_metadata: git_metadata.as_deref(),
                                 };
                                 scan.run(&root, &settings, &sink, &cache);
                             };
@@ -739,8 +748,14 @@ impl Host {
             let trusted = trusted.load(Ordering::Acquire);
             std::thread::Builder::new().name("openidea-vcs-roots".into()).spawn(move || {
                 scan_repositories(&root, &repos, git_metadata.as_deref(), &settings, &sink, &build_cache, trusted);
-                let backend_scan =
-                    BackendScan { backends: &backends, providers: &providers, lock: &scan, trusted: &trust };
+                let backend_scan = BackendScan {
+                    backends: &backends,
+                    providers: &providers,
+                    lock: &scan,
+                    trusted: &trust,
+                    repos: Some(&repos),
+                    git_metadata: git_metadata.as_deref(),
+                };
                 backend_scan.run(&root, &settings, &sink, &build_cache);
             })?;
         }
@@ -1240,6 +1255,21 @@ fn scan_repositories(
     }
 }
 
+fn update_metadata_watch(
+    watch: Option<&ide_vcs::MetadataWatch>,
+    repos: &RwLock<Repos>,
+    backends: &[Arc<dyn Backend>],
+    root: &Path,
+) {
+    let Some(watch) = watch else { return };
+    let extra: Vec<PathBuf> = backends
+        .iter()
+        .filter_map(|b| (b.as_ref() as &dyn std::any::Any).downcast_ref::<ide_vcs::SvnRepo>())
+        .map(|svn| svn.metadata_dir().to_path_buf())
+        .collect();
+    watch.set_repos_and_extra(repos.read().all(), &extra, root);
+}
+
 /// The repository containing `root` and those nested below it or below a content root,
 /// with the project's Directory Mappings applied.
 /// The project-open scan and the watcher's rescan share these skip rules.
@@ -1251,11 +1281,20 @@ fn discover_repositories(root: &Path, settings: &SettingsStore, build_cache: &Pa
     }
     let found = detect_repositories(root, &settings, build_cache, trusted)?;
     let mappings = &settings.vcs.mappings;
-    if mappings.is_empty() {
+    let resolve = |list: &[String]| -> Vec<PathBuf> { list.iter().map(|p| VcsMappings::resolve(root, p)).collect() };
+    let mut excluded = resolve(&mappings.excluded);
+    if settings.vcs.svn.enabled {
+        for (raw, kind) in &mappings.kinds {
+            if *kind == VcsMappingKind::Subversion {
+                excluded.push(VcsMappings::resolve(root, raw));
+            }
+        }
+    }
+    let added = resolve(&mappings.added);
+    if excluded.is_empty() && added.is_empty() {
         return Ok(found);
     }
-    let resolve = |list: &[String]| -> Vec<PathBuf> { list.iter().map(|p| VcsMappings::resolve(root, p)).collect() };
-    Ok(found.mapped(&resolve(&mappings.excluded), &resolve(&mappings.added), root))
+    Ok(found.mapped(&excluded, &added, root))
 }
 
 fn detect_repositories(
@@ -1335,6 +1374,15 @@ struct BackendScan<'a> {
     providers: &'a [Arc<dyn BackendProvider>],
     lock: &'a Mutex<()>,
     trusted: &'a AtomicBool,
+    repos: Option<&'a RwLock<Repos>>,
+    git_metadata: Option<&'a ide_vcs::MetadataWatch>,
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    dunce::canonicalize(a).ok().zip(dunce::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
 }
 
 impl BackendScan<'_> {
@@ -1349,8 +1397,17 @@ impl BackendScan<'_> {
         let mut found: Vec<Arc<dyn Backend>> = Vec::new();
         if trusted && !self.providers.is_empty() {
             let settings = settings.effective();
+            let svn_enabled = settings.vcs.svn.enabled;
+            let excluded: Vec<PathBuf> =
+                settings.vcs.mappings.excluded.iter().map(|p| VcsMappings::resolve(root, p)).collect();
             let mut folders = vec![root.to_path_buf()];
             folders.extend(content_roots(&settings, root, build_cache, trusted));
+            for added in &settings.vcs.mappings.added {
+                let p = VcsMappings::resolve(root, added);
+                if p.exists() && !folders.iter().any(|f| same_canonical_path(f, &p)) {
+                    folders.push(p);
+                }
+            }
             let markers: Vec<&str> = self.providers.iter().filter_map(|p| p.marker()).collect();
             let skip = repository_scan_skips(&settings);
             for folder in &folders {
@@ -1372,10 +1429,27 @@ impl BackendScan<'_> {
                     ask_providers(&nested, marked, &mut found);
                 }
             }
+            found.retain(|b| {
+                (svn_enabled || b.kind() != ide_vcs::VcsKind::Subversion)
+                    && !excluded.iter().any(|ex| same_canonical_path(b.root(), ex))
+            });
+            let svn_exe = settings.vcs.svn.executable.trim();
+            let svn_exe = (!svn_exe.is_empty()).then(|| Path::new(svn_exe));
+            let ignored = settings.ignored_names();
+            for b in &found {
+                if let Some(svn) = (b.as_ref() as &dyn std::any::Any).downcast_ref::<ide_vcs::SvnRepo>() {
+                    svn.set_execution_allowed(true);
+                    svn.set_svn_executable(svn_exe);
+                    svn.set_ignored_names(ignored.clone());
+                }
+            }
         }
         let roots =
             |list: &[Arc<dyn Backend>]| list.iter().map(|b| (b.kind(), b.root().to_path_buf())).collect::<Vec<_>>();
         if roots(&found) != roots(&self.backends.read()) {
+            if let Some(repos) = self.repos {
+                update_metadata_watch(self.git_metadata, repos, &found, root);
+            }
             *self.backends.write() = found;
             sink.emit(IdeEvent::VcsChanged { root: root.to_path_buf().into() });
         }
@@ -1387,6 +1461,47 @@ impl Project {
     pub fn detected_repository_roots(&self) -> IdeResult<Vec<PathBuf>> {
         let settings = self.settings.effective();
         Ok(detect_repositories(&self.root, &settings, &self.build_cache_dir(), self.is_trusted())?.roots())
+    }
+
+    /// All detected VCS roots (Git and SVN) with every VCS kind present at each root.
+    pub fn detected_vcs_roots(&self) -> IdeResult<Vec<(PathBuf, Vec<ide_vcs::VcsKind>)>> {
+        let settings = self.settings.effective();
+        let build_cache = self.build_cache_dir();
+        let trusted = self.is_trusted();
+        let mut by_root: std::collections::BTreeMap<PathBuf, Vec<ide_vcs::VcsKind>> = std::collections::BTreeMap::new();
+        for git_root in detect_repositories(&self.root, &settings, &build_cache, trusted)?.roots() {
+            by_root.entry(git_root).or_default().push(ide_vcs::VcsKind::Git);
+        }
+        if trusted {
+            let mut folders = vec![self.root.clone()];
+            folders.extend(content_roots(&settings, &self.root, &build_cache, trusted));
+            for added in &settings.vcs.mappings.added {
+                let p = VcsMappings::resolve(&self.root, added);
+                if p.exists() && !folders.iter().any(|f| same_canonical_path(f, &p)) {
+                    folders.push(p);
+                }
+            }
+            let skip = repository_scan_skips(&settings);
+            let mut svn_candidates = Vec::new();
+            for folder in &folders {
+                if let Ok(Some(r)) = ide_vcs::SvnRepo::discover(folder) {
+                    svn_candidates.push(r.root().to_path_buf());
+                }
+                for nested in ide_vcs::marked_folders(folder, &[".svn"], &skip) {
+                    if let Ok(Some(r)) = ide_vcs::SvnRepo::discover(&nested) {
+                        svn_candidates.push(r.root().to_path_buf());
+                    }
+                }
+            }
+            for svn_root in svn_candidates {
+                let target = by_root.keys().find(|k| same_canonical_path(k, &svn_root)).cloned().unwrap_or(svn_root);
+                let kinds = by_root.entry(target).or_default();
+                if !kinds.contains(&ide_vcs::VcsKind::Subversion) {
+                    kinds.push(ide_vcs::VcsKind::Subversion);
+                }
+            }
+        }
+        Ok(by_root.into_iter().collect())
     }
 
     pub fn refresh_repositories(&self) {
@@ -1410,6 +1525,8 @@ impl Project {
             providers: &self.vcs_providers,
             lock: &self.backend_scan,
             trusted: &self.trusted,
+            repos: Some(&self.repos),
+            git_metadata: self.git_metadata.as_deref(),
         };
         scan.run(&self.root, &self.settings, &self.sink, &self.build_cache_dir());
     }
@@ -1422,13 +1539,37 @@ impl Project {
 
     /// The project's non-Git working copies; none while it is in Restricted Mode. A working
     /// copy rooted where a Git repository is (a folder with both `.git` and `.svn`) is left to
-    /// Git, so each root is reported once.
+    /// Git unless Directory Mappings maps it to Subversion, so each root is reported once.
     pub fn backends(&self) -> Vec<Arc<dyn Backend>> {
         if !self.is_trusted() {
             return Vec::new();
         }
+        let settings = self.settings.effective();
+        let svn_enabled = settings.vcs.svn.enabled;
+        let excluded: Vec<PathBuf> =
+            settings.vcs.mappings.excluded.iter().map(|p| VcsMappings::resolve(&self.root, p)).collect();
+        let svn_exe = self.svn_executable();
+        let ignored = settings.ignored_names();
         let repos = self.repos.read();
-        self.backends.read().iter().filter(|b| repos.at_root(b.root()).is_none()).cloned().collect()
+        let list: Vec<Arc<dyn Backend>> = self
+            .backends
+            .read()
+            .iter()
+            .filter(|b| {
+                (svn_enabled || b.kind() != ide_vcs::VcsKind::Subversion)
+                    && !excluded.iter().any(|ex| same_canonical_path(b.root(), ex))
+                    && repos.at_root(b.root()).is_none()
+            })
+            .cloned()
+            .collect();
+        for b in &list {
+            if let Some(svn) = (b.as_ref() as &dyn std::any::Any).downcast_ref::<ide_vcs::SvnRepo>() {
+                svn.set_execution_allowed(true);
+                svn.set_svn_executable(svn_exe.as_deref());
+                svn.set_ignored_names(ignored.clone());
+            }
+        }
+        list
     }
 
     /// The non-Git working copy `path` belongs to: the deepest one holding it, unless a Git
@@ -1446,6 +1587,56 @@ impl Project {
             None if self.repos.read().is_empty() => self.backends().into_iter().next(),
             None => None,
         }
+    }
+
+    /// Settings › Version Control › Subversion › Enable Subversion integration (effective value).
+    pub fn svn_enabled(&self) -> bool {
+        self.settings.read_effective(|s| s.vcs.svn.enabled)
+    }
+
+    /// Settings › Version Control › Subversion › Path to svn executable (effective value).
+    pub fn svn_executable(&self) -> Option<PathBuf> {
+        let exe = self.settings.read_effective(|s| s.vcs.svn.executable.trim().to_owned());
+        (self.is_trusted() && !exe.is_empty()).then(|| PathBuf::from(exe))
+    }
+
+    pub fn with_svn_at<T>(&self, at: Option<&Path>, f: impl FnOnce(&ide_vcs::SvnRepo) -> IdeResult<T>) -> IdeResult<T> {
+        let backends = self.backends();
+        let backend = match at {
+            Some(root) => backends.into_iter().find(|b| same_canonical_path(b.root(), root)),
+            None => backends.into_iter().find(|b| b.kind() == ide_vcs::VcsKind::Subversion),
+        };
+        let Some(backend) = backend else {
+            return Err(match at {
+                Some(root) => {
+                    IdeError::unavailable(format!("{} is not a Subversion working copy of the project", root.display()))
+                }
+                None => IdeError::unavailable("project is not a Subversion working copy"),
+            });
+        };
+        let svn = (backend.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<ide_vcs::SvnRepo>()
+            .ok_or_else(|| IdeError::unavailable("repository is not a Subversion working copy"))?;
+        f(svn)
+    }
+
+    pub fn with_svn_of<T>(&self, path: &Path, f: impl FnOnce(&ide_vcs::SvnRepo) -> IdeResult<T>) -> IdeResult<T> {
+        let Some(backend) = self.backend_of(path) else {
+            return Err(IdeError::unavailable(format!("{} is not in a Subversion working copy", path.display())));
+        };
+        let svn = (backend.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<ide_vcs::SvnRepo>()
+            .ok_or_else(|| IdeError::unavailable(format!("{} is not in a Subversion working copy", path.display())))?;
+        f(svn)
+    }
+
+    pub fn with_svn_recorded<T>(
+        &self,
+        at: Option<&Path>,
+        operation: Option<&str>,
+        f: impl FnOnce(&ide_vcs::SvnRepo) -> IdeResult<T>,
+    ) -> IdeResult<T> {
+        self.with_svn_at(at, |svn| self.backend_recorded(svn, operation, |_| f(svn)))
     }
 
     /// Settings › Version Control › Git › Enable Git integration (effective value).

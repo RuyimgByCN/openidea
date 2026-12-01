@@ -1584,6 +1584,8 @@ mod tests {
                 name: "app".into(),
                 display_name: "app".into(),
                 is_git: false,
+                is_svn: false,
+                has_vcs: false,
                 settings: Default::default(),
                 workspace: None,
                 unity: None,

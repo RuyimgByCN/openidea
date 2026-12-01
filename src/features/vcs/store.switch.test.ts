@@ -24,8 +24,26 @@ vi.mock(import("@/platform/ipc"), async (original) => ({
   isTauri: vi.fn(() => false),
 }));
 
-const git: ProjectInfo = { root: "/a", name: "a", isGit: true, trusted: true, settings: {} };
-const nonGit: ProjectInfo = { root: "/b", name: "b", isGit: false, trusted: true, settings: {} };
+const git: ProjectInfo = {
+  root: "/a",
+  name: "a",
+  displayName: "a",
+  isGit: true,
+  isSvn: false,
+  hasVcs: true,
+  trusted: true,
+  settings: {},
+};
+const nonGit: ProjectInfo = {
+  root: "/b",
+  name: "b",
+  displayName: "b",
+  isGit: false,
+  isSvn: false,
+  hasVcs: false,
+  trusted: true,
+  settings: {},
+};
 const branch: BranchInfo = {
   head: "feature-a",
   headCommit: "abc1234",
@@ -231,7 +249,7 @@ describe("VCS status ownership", () => {
   it("does not enable VCS from a discovery started before reopening the same folder", async () => {
     const reply = deferred<Ok<VcsRoot[]>>();
     const request = vi.mocked(commands.vcsRoots).mockReturnValueOnce(reply.promise);
-    const folder = { ...git, isGit: false };
+    const folder = { ...git, isGit: false, hasVcs: false };
     useProject.setState({ project: folder });
     vi.mocked(isTauri).mockReturnValueOnce(true);
     const discovering = discoverRoots();

@@ -16,11 +16,20 @@ pub async fn vcs_ignored_files(host: &Host, window: &str) -> IdeResult<Vec<FileS
     host.blocking(move || {
         let settings = project.settings.effective();
         let repos = project.repos();
+        let backends = project.backends();
         let ignored = settings.ignored_names();
         for repo in repos.all() {
             repo.set_ignored_names(ignored.clone());
         }
-        repos.ignored_files()
+        let mut out = if repos.is_empty() && !backends.is_empty() { Vec::new() } else { repos.ignored_files()? };
+        for backend in backends {
+            if let Some(svn) = (backend.as_ref() as &dyn std::any::Any).downcast_ref::<ide_vcs::SvnRepo>()
+                && let Ok(files) = svn.ignored_files()
+            {
+                out.extend(files);
+            }
+        }
+        Ok(out)
     })
     .await
 }

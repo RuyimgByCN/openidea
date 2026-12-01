@@ -45,13 +45,38 @@ export function isMenuRoute(v: unknown): v is MenuRoute {
   return typeof v === "object" && v !== null && typeof (v as MenuRoute).action === "string";
 }
 
+export const SVN_MENU_ACTION_ALIAS: Record<string, string> = {
+  "vcs.svn.commit": "vcs.commit",
+  "vcs.svn.resolveConflicts": "vcs.resolveConflicts",
+  "vcs.svn.showLog": "vcs.showLog",
+  "vcs.svn.createPatch": "vcs.createPatch",
+  "vcs.svn.applyPatch": "vcs.applyPatch",
+  "vcs.svn.applyPatchFromClipboard": "vcs.applyPatchFromClipboard",
+  "vcs.svn.shelve": "vcs.shelve",
+  "vcs.svn.showShelf": "vcs.showShelf",
+  "vcs.svn.rollback": "vcs.rollback",
+  "vcs.svn.addToVcs": "vcs.addToVcs",
+  "vcs.svn.annotate": "vcs.annotate",
+  "vcs.svn.showDiff": "vcs.showDiff",
+  "vcs.svn.compareWithRevision": "vcs.compareWithRevision",
+  "vcs.svn.showHistory": "vcs.showHistory",
+  "vcs.svn.showHistoryForSelection": "vcs.showHistoryForSelection",
+  "vcs.svn.localHistory": "vcs.localHistory",
+  "vcs.svn.putLabel": "localHistory.putLabel",
+  "vcs.svn.operations": "vcs.operations",
+};
+
+export function resolveMenuAction(id: string): string {
+  return SVN_MENU_ACTION_ALIAS[id] ?? id;
+}
+
 /** Runs the action a menu item stands for. Returns whether it ran. */
 export function routeMenuEvent(
   payload: unknown,
   run = (id: string, arg?: unknown) => executeActionFrom("menu", id, arg),
 ): Promise<boolean> {
   if (!isMenuRoute(payload) || !payload.action) return Promise.resolve(false);
-  return run(payload.action, payload.arg ?? undefined);
+  return run(resolveMenuAction(payload.action), payload.arg ?? undefined);
 }
 
 /** How long an action chosen from the menu may take to open its dialog or popup. */
@@ -121,13 +146,19 @@ export function buildMenuConfig(os: HostOs): MenuConfig {
     const accelerator = first && menuAccelerator(first);
     if (accelerator) accelerators[id] = accelerator;
   }
+  for (const [menuId, actionId] of Object.entries(SVN_MENU_ACTION_ALIAS)) {
+    if (accelerators[actionId]) accelerators[menuId] = accelerators[actionId];
+  }
   return {
     locale: useI18n.getState().locale,
     labels,
     accelerators,
     dynamic: dynamicMenuItems(),
     checked: toggledActions(),
-    hidden: hiddenMenuEntries(),
+    hidden: hiddenMenuEntries(undefined, {
+      hasGit: getContext().vcsHasGit === true,
+      hasSvn: getContext().vcsHasSvn === true,
+    }),
   };
 }
 
@@ -191,7 +222,7 @@ export function menuActionIds(nodes: readonly MenuNode[], out = new Set<string>(
 export function disabledMenuActions(ids: Iterable<string>): string[] {
   const out: string[] = [];
   for (const id of ids) {
-    const action = getAction(id);
+    const action = getAction(resolveMenuAction(id));
     if (action && !isActionEnabled(action)) out.push(id);
   }
   return out.sort();
@@ -296,7 +327,13 @@ export function installMenuBridge(): () => void {
     useMenuSlotItems.subscribe(push),
     useContextKeys.subscribe((s, prev) => {
       pushEnablement();
-      if (javaFileNameOf(s.editorPath) !== javaFileNameOf(prev.editorPath)) push();
+      if (
+        javaFileNameOf(s.editorPath) !== javaFileNameOf(prev.editorPath) ||
+        s.vcsHasGit !== prev.vcsHasGit ||
+        s.vcsHasSvn !== prev.vcsHasSvn
+      ) {
+        push();
+      }
     }),
     useActions.subscribe(() => pushEnablement()),
     // Project membership and names also change the Open Recent list.
@@ -306,8 +343,9 @@ export function installMenuBridge(): () => void {
       // View › Appearance check marks and Status Bar Widgets.
       if (s.settings?.appearance !== prev.settings?.appearance) push();
     }),
-    // Settings › Git › Enable Git integration shows or hides the Git menu.
+    // Settings › Git / Subversion enablement and detected repo kinds show or hide the Git/Subversion menus.
     onWorkflowSettingsChange((w) => w.vcs.git.enabled, push),
+    onWorkflowSettingsChange((w) => w.vcs.svn.enabled, push),
   ];
   return () => {
     disposed = true;

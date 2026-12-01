@@ -42,7 +42,7 @@ import {
 } from "../logStore";
 import { formatTime } from "../model";
 import { commitKey, commitRepo, graphCommit, type RepoCommit } from "../multiRoot";
-import { currentRepo, currentRepoRoot, useVcs } from "../store";
+import { currentRepo, currentRepoRoot, isSvnOnly, repoKind, useVcs } from "../store";
 import { ColumnHeaders } from "./ColumnHeaders";
 import { CommitSignature } from "./CommitMessage";
 import { CommitRow } from "./CommitRow";
@@ -97,6 +97,10 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   const speedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(speedTimer.current), []);
   useEffect(() => () => setContext("vcsLogRevisionFocus", false), []);
+  const allSvn =
+    useVcs((s) => isSvnOnly(s)) || (all.length > 0 && all.every((c) => repoKind(commitRepo(c)) === "subversion"));
+  const hasSvnCommit = allSvn || all.some((c) => repoKind(commitRepo(c)) === "subversion");
+  const showHash = opts.showHash || allSvn;
   const columns = useMemo(() => {
     const builtins: LogColumn[] = [
       ...(opts.showAuthor ? [{ id: "author", title: "Author", width: 130, render: (c: Commit) => c.author }] : []),
@@ -111,7 +115,9 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
             },
           ]
         : []),
-      ...(opts.showHash ? [{ id: "hash", title: "Hash", width: 72, render: (c: Commit) => c.shortId }] : []),
+      ...(showHash
+        ? [{ id: "hash", title: hasSvnCommit ? "Revision" : "Hash", width: 72, render: (c: Commit) => c.shortId }]
+        : []),
       ...(opts.showSignature
         ? [{ id: "signature", title: "Signature", width: 100, render: (c: Commit) => <CommitSignature commit={c} /> }]
         : []),
@@ -134,7 +140,8 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   }, [
     opts.showAuthor,
     opts.showDate,
-    opts.showHash,
+    showHash,
+    hasSvnCommit,
     opts.showSignature,
     opts.showGitHubChecks,
     opts.commitTimestamp,

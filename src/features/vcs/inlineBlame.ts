@@ -16,7 +16,7 @@ import { tx, useI18n } from "@/platform/i18n";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { isUncommitted } from "./blame";
-import { repoOf, statusOf, useVcs } from "./store";
+import { baseRevisionFor, repoOf, statusOf, useVcs } from "./store";
 
 export function relativeBlameDate(timeMs: number | null, now = Date.now()): string {
   if (timeMs === null) return "";
@@ -403,8 +403,8 @@ export function inlineBlame(ctx: EditorDocContext): Extension {
         const generation = this.generation;
         try {
           const lines = await this.cache.get(doc, async () => {
-            // Blame also returns synthetic entries for paths absent from HEAD (ignored / new files).
-            if ((await call(commands.vcsFileAt(ctx.path, "HEAD"))) === null) return [];
+            // Blame also returns synthetic entries for paths absent from BASE/HEAD (ignored / new files).
+            if ((await call(commands.vcsFileAt(ctx.path, baseRevisionFor(ctx.path)))) === null) return [];
             return call(commands.vcsBlame(ctx.path, doc.toString(), null));
           });
           if (this.destroyed || generation !== this.generation || doc !== this.view.state.doc || !this.enabled())

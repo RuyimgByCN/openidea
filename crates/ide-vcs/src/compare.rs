@@ -53,7 +53,7 @@ fn comparison_children(path: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name() != ".git" && entry.file_name() != ".openidea")
+        .filter(|entry| entry.file_name() != ".git" && entry.file_name() != ".svn" && entry.file_name() != ".openidea")
         .map(|entry| entry.path())
         .collect()
 }

@@ -841,8 +841,21 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let common =
-            ["file", "edit", "view", "navigate", "code", "refactor", "build", "run", "git", "tools", "window", "help"];
+        let common = [
+            "file",
+            "edit",
+            "view",
+            "navigate",
+            "code",
+            "refactor",
+            "build",
+            "run",
+            "git",
+            "subversion",
+            "tools",
+            "window",
+            "help",
+        ];
         assert_eq!(top(Os::Mac), [&["app"][..], &common[..]].concat());
         assert_eq!(top(Os::Windows), common.to_vec());
     }

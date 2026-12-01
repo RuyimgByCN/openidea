@@ -1,7 +1,8 @@
 /** Main menu for the frameless title bar, with hamburger and persistent title modes. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
-import { useContextKeys } from "@/platform/context";
+import { getContext, useContextKeys } from "@/platform/context";
+import { resolveMenuAction } from "@/features/app/menuBridge";
 import { useProject } from "@/platform/project";
 import { lookup, t, useI18n } from "@/platform/i18n";
 import { commands, type MenuNode } from "@/platform/ipc";
@@ -44,7 +45,7 @@ export function menuItems(nodes: MenuNode[]): MenuItem[] {
       case "action":
         return {
           kind: "action",
-          action: n.id,
+          action: resolveMenuAction(n.id),
           arg: n.arg ?? undefined,
           label: n.arg ? n.label : label(n.id, n.label),
           ...(n.checked != null && { checked: n.checked }),
@@ -95,7 +96,11 @@ function withoutHidden(nodes: MenuNode[], hidden: readonly string[]): MenuNode[]
 
 async function loadMenus(): Promise<Submenu[]> {
   const model: MenuNode[] = await commands.menuModel().catch(() => []);
-  return withoutHidden(model, hiddenMenuEntries()).filter(isSubmenu);
+  const ctx = getContext();
+  return withoutHidden(
+    model,
+    hiddenMenuEntries(undefined, { hasGit: ctx.vcsHasGit === true, hasSvn: ctx.vcsHasSvn === true }),
+  ).filter(isSubmenu);
 }
 
 type MainMenuProps = {
@@ -113,6 +118,8 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
   useI18n((s) => s.locale);
   useContextKeys((s) => javaFileNameOf(s.editorPath));
   const gitEnabled = useWorkflowSettings((w) => w.vcs.git.enabled);
+  const svnEnabled = useWorkflowSettings((w) => w.vcs.svn.enabled);
+  const vcsMenuKind = useContextKeys((s) => `${s.vcsHasGit === true}:${s.vcsHasSvn === true}`);
   const iconSize = useChromeIconSize();
   const [menus, setMenus] = useState<Submenu[]>([]);
   const [expanded, setExpanded] = useState(false);
@@ -148,7 +155,7 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
     return () => {
       disposed = true;
     };
-  }, [merged, row, gitEnabled]);
+  }, [merged, row, gitEnabled, svnEnabled, vcsMenuKind]);
   useEffect(() => {
     if (!(merged || row) || open === null) return;
     let disposed = false;

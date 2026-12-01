@@ -3,7 +3,7 @@ import { useRemote } from "@/platform/remote";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { cancelIncomingCheck, fetchIncomingRemotes, inspectIncomingRefs } from "./incomingRequest";
 import { errorMessage, logConsole } from "./ops";
-import { refreshNow, useVcs } from "./store";
+import { gitRoots, refreshNow, repoKind, useVcs } from "./store";
 
 const FIRST_DELAY = 20_000;
 
@@ -97,11 +97,14 @@ export function installIncomingCheck(): () => void {
 
   const schedule = (delay: number) => {
     clearTimeout(timer);
-    const { available, hasRemotes, roots, unavailableRoots } = useVcs.getState();
+    const s = useVcs.getState();
+    const { available, hasRemotes, roots, unavailableRoots } = s;
+    const hasGit = gitRoots(s).length > 0 || (!!s.root && repoKind(s.root, s) === "git");
     const hasActiveRoots = roots.length > 0 || unavailableRoots.length === 0;
     if (
       !disposed &&
       available &&
+      hasGit &&
       hasActiveRoots &&
       hasRemotes !== false &&
       workflowSettings().vcs.git.incomingCheck !== "never"
@@ -119,7 +122,14 @@ export function installIncomingCheck(): () => void {
       const s = useVcs.getState();
       if (!s.available) return;
       const mode = workflowSettings().vcs.git.incomingCheck;
-      const roots = s.roots.length ? s.roots : s.unavailableRoots.length ? [] : s.root ? [s.root] : [];
+      const git = gitRoots(s);
+      const roots = git.length
+        ? git
+        : s.unavailableRoots.length
+          ? []
+          : s.root && repoKind(s.root, s) === "git"
+            ? [s.root]
+            : [];
       if (!roots.length) return;
       if (mode === "check") await checkIncoming(roots, stale);
       else if ((await fetchIncoming(roots, mode === "always" ? new Map() : deferred, stale)) && !stale())
@@ -138,10 +148,16 @@ export function installIncomingCheck(): () => void {
     schedule(FIRST_DELAY);
   };
 
+  const sameKinds = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>) => {
+    const keysA = Object.keys(a);
+    return keysA.length === Object.keys(b).length && keysA.every((k) => a[k] === b[k]);
+  };
+
   const unsubVcs = useVcs.subscribe((s, prev) => {
     if (
       s.root !== prev.root ||
       s.roots !== prev.roots ||
+      !sameKinds(s.kinds, prev.kinds) ||
       s.unavailableRoots !== prev.unavailableRoots ||
       s.available !== prev.available
     )
